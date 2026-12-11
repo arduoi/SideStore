@@ -258,3 +258,11 @@ index 01b6e27..022b71d 100644
                  if newPortReachable {
                      gateway.setPort(resolved.port, for: currentProtocol)
                      reachable = true
+diff --git a/Sources/Socks5ProxyConfiguration.swift b/Sources/Socks5ProxyConfiguration.swift
+new file mode 100644
+index 0000000..a982a67
+--- /dev/null
++++ b/Sources/Socks5ProxyConfiguration.swift
+@@ -0,0 +1,2 @@
++import DeviceGatewayAPI
++public typealias Socks5ProxyConfiguration = DeviceGatewayAPI.Socks5ProxyConfiguration

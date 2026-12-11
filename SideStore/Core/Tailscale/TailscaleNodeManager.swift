@@ -64,7 +64,7 @@ final class TailscaleNodeManager: ObservableObject {
 
         state = .starting
         do {
-            let directory = Self.stateDirectory()
+            var directory = Self.stateDirectory()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try? FileManager.default.setAttributes(
                 [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
@@ -270,7 +270,7 @@ struct EmbeddedTailscaleControls: View {
             Text(manager.state.description)
                 .foregroundColor(.secondary)
         }
-        Button("Authenticate embedded Tailscale node") {
+        SwiftUI.Button("Authenticate embedded Tailscale node") {
             Task {
                 do { try await manager.authenticate() }
                 catch { debugLog("[ConnectionConfig] Tailscale authorisation failed: \(error.localizedDescription)") }
