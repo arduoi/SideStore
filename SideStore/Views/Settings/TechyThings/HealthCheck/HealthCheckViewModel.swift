@@ -9,6 +9,7 @@
 import SwiftUI
 import Minimuxer
 import Combine
+import Network
 
 /*
  Minimuxer.shared().isReady Result Mapping to Core Requirements Statuses:
@@ -31,6 +32,14 @@ final class HealthCheckViewModel: ObservableObject {
     @Published var isUsbSatisfied = false
     @Published var isBridgeSatisfied = false
     @Published var connectionMode: DeviceConnectionMode = .localVPN
+    @Published var isEmbeddedTailscaleTransport = false
+    @Published var isSocks5ProxyConfigured = false
+    @Published var isCellularAvailable: Bool? = nil
+    @Published var networkPathAvailable: Bool? = nil
+    @Published var networkPathDescription = "Checking"
+    @Published var tcpReachability: Bool? = nil
+    @Published var remotePairingVerification: Bool? = nil
+    @Published var tunnelEstablished: Bool? = nil
     @Published var isUTunAvailable = false
     @Published var isIKEv2IPSecAvailable = false
     
@@ -61,6 +70,9 @@ final class HealthCheckViewModel: ObservableObject {
     @Published var minimuxerReadyResult: Result<Bool, MinimuxerError>? = nil
     @Published var availableInterfaces: [LocalInterfaceInfo] = []
 
+    private var cellularPathMonitor: NWPathMonitor?
+    private let cellularPathQueue = DispatchQueue(label: "SideStore.HealthCheck.CellularPath")
+
     struct HealthCheckMetrics {
         let connectionMode: DeviceConnectionMode
         let wifi: Bool
@@ -77,10 +89,14 @@ final class HealthCheckViewModel: ObservableObject {
         let remoteServerIp: String
         let remotePeerIp: String?
         let remoteReachable: Bool
+        let isEmbeddedTailscaleTransport: Bool
+        let socks5ProxyConfigured: Bool
         let protocolStr: String
         let pingSuccess: Bool
+        let tcpReachability: Bool?
         let ddi: Bool
-        let pairingVerified: Bool
+        let pairingVerified: Bool?
+        let tunnelEstablished: Bool?
         let isRpPairing: Bool
         let isPairingLoaded: Bool
         let readyResult: Result<Bool, MinimuxerError>
@@ -89,6 +105,13 @@ final class HealthCheckViewModel: ObservableObject {
 
     nonisolated private func fetchMetrics() async -> HealthCheckMetrics {
         let mode = await minimuxer.core.getConnectionMode()
+        let isEmbeddedTailscaleTransport = ConnectionConfig.shared.useTailscaleTransport
+        #if os(iOS)
+        if isEmbeddedTailscaleTransport, #available(iOS 17.0, *) {
+            try? await TailscaleNodeManager.shared.startIfConfigured()
+        }
+        #endif
+        let socks5ProxyConfigured = ConnectionConfig.shared.tailscaleProxyConfiguration != nil
         let wifi = minimuxer.network.isWifiSatisfied
         let wired = minimuxer.network.isWiredSatisfied
         let usb = minimuxer.network.isUsbSatisfied
@@ -117,13 +140,30 @@ final class HealthCheckViewModel: ObservableObject {
         }
         
         let targetIp = mode == .localVPN ? (overrideTunnelPeerEffective ? overrideTunnelPeerIp : (ConnectionConfig.shared.tunnelPeerIp ?? "")) : remoteServerIp
-        let pingSuccess = !targetIp.isEmpty && minimuxer.core.testDeviceConnection(ifaddr: targetIp)
-        
-        let ddi = (try? await minimuxer.core.isDDIMounted()) ?? false
-        let pairingVerified = (try? await fetchUDID(forceLive: true)) != nil
+        let tcpReachability: Bool?
+        if targetIp.isEmpty || (isEmbeddedTailscaleTransport && !socks5ProxyConfigured) {
+            tcpReachability = nil
+        } else {
+            tcpReachability = minimuxer.core.testDeviceConnection(ifaddr: targetIp)
+        }
+        let pingSuccess = tcpReachability == true
         let isRpPairing = minimuxer.core.pairingFileType == .rppairing
         let isPairingLoaded = minimuxer.core.isPairingFileLoaded
-        let readyResult = await minimuxer.core.isReady(withDDIMountCheck: true)
+        let pairingCheckCanRun = !isEmbeddedTailscaleTransport
+            || (socks5ProxyConfigured && tcpReachability == true && isRpPairing)
+        let pairingVerified: Bool? = pairingCheckCanRun
+            ? ((try? await fetchUDID(forceLive: true)) != nil)
+            : nil
+        let readyResult: Result<Bool, MinimuxerError>
+        if isEmbeddedTailscaleTransport {
+            readyResult = await isMinimuxerReady()
+        } else {
+            readyResult = await minimuxer.core.isReady(withDDIMountCheck: true)
+        }
+        let tunnelEstablished: Bool? = isEmbeddedTailscaleTransport && !socks5ProxyConfigured
+            ? nil
+            : readyResult.isSuccess
+        let ddi = (try? await minimuxer.core.isDDIMounted()) ?? false
         let scanned = minimuxer.network.activeInterfaces
         
         return HealthCheckMetrics(
@@ -132,13 +172,19 @@ final class HealthCheckViewModel: ObservableObject {
             tunnelIfaceIp: tunnelIfaceIp, tunnelIfaceSubnetMask: tunnelIfaceSubnetMask, tunnelPeerIp: tunnelPeerIp,
             overrideTunnelPeerIp: overrideTunnelPeerIp, overrideTunnelPeerEffective: overrideTunnelPeerEffective,
             remoteServerIp: remoteServerIp, remotePeerIp: remotePeerIp, remoteReachable: remoteReachable,
+            isEmbeddedTailscaleTransport: isEmbeddedTailscaleTransport,
+            socks5ProxyConfigured: socks5ProxyConfigured,
             protocolStr: protocolStr, pingSuccess: pingSuccess,
-            ddi: ddi, pairingVerified: pairingVerified, isRpPairing: isRpPairing, isPairingLoaded: isPairingLoaded,
+            tcpReachability: tcpReachability, ddi: ddi, pairingVerified: pairingVerified,
+            tunnelEstablished: tunnelEstablished, isRpPairing: isRpPairing, isPairingLoaded: isPairingLoaded,
             readyResult: readyResult, scanned: scanned
         )
     }
 
     func observeMetrics() async {
+        startCellularPathMonitoring()
+        defer { stopCellularPathMonitoring() }
+
         // Perform initial diagnostics load
         let initialMetrics = await self.fetchMetrics()
         let initialStatus = self.computeStatuses(initialMetrics)
@@ -163,6 +209,43 @@ final class HealthCheckViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private func startCellularPathMonitoring() {
+        guard cellularPathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        cellularPathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            let isAvailable = path.status == .satisfied
+            let isCellular = isAvailable && path.usesInterfaceType(.cellular)
+            let description: String
+            if !isAvailable {
+                description = "Unavailable"
+            } else if path.usesInterfaceType(.cellular) {
+                description = "Cellular"
+            } else if path.usesInterfaceType(.wifi) {
+                description = "Wi-Fi"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                description = "Ethernet"
+            } else {
+                description = "Other network"
+            }
+            Task { @MainActor [weak self] in
+                self?.updateNetworkPath(isAvailable: isAvailable, isCellular: isCellular, description: description)
+            }
+        }
+        monitor.start(queue: cellularPathQueue)
+    }
+
+    private func stopCellularPathMonitoring() {
+        cellularPathMonitor?.cancel()
+        cellularPathMonitor = nil
+    }
+
+    private func updateNetworkPath(isAvailable: Bool, isCellular: Bool, description: String) {
+        networkPathAvailable = isAvailable
+        isCellularAvailable = isCellular
+        networkPathDescription = description
     }
 
     @MainActor
@@ -205,14 +288,14 @@ final class HealthCheckViewModel: ObservableObject {
         case .success:
             let pingSat = m.pingSuccess
             let isPairingLoaded = minimuxer.core.isPairingFileLoaded
-            let pairingSat: Bool? = m.pairingVerified ? true : (isPairingLoaded ? nil : false)
+            let pairingSat: Bool? = m.pairingVerified ?? (isPairingLoaded ? nil : false)
             let ddiSat = m.ddi
             return (netSat, vpnSat, ipsecSat, pingSat, pairingSat, ddiSat)
 
         case .failure(let error):
             var pingSat: Bool? = m.pingSuccess
             let isPairingLoaded = minimuxer.core.isPairingFileLoaded
-            var pairingSat: Bool? = m.pairingVerified ? true : (isPairingLoaded ? nil : false)
+            var pairingSat: Bool? = m.pairingVerified ?? (isPairingLoaded ? nil : false)
             var ddiSat: Bool? = m.ddi
 
             switch error {
@@ -244,6 +327,8 @@ final class HealthCheckViewModel: ObservableObject {
     @MainActor
     func updateUI(metrics: HealthCheckMetrics, status: CoreRequirementStatuses) {
         self.connectionMode = metrics.connectionMode
+        self.isEmbeddedTailscaleTransport = metrics.isEmbeddedTailscaleTransport
+        self.isSocks5ProxyConfigured = metrics.socks5ProxyConfigured
         self.isWifiSatisfied = metrics.wifi
         self.isWiredSatisfied = metrics.wired
         self.isUsbSatisfied = metrics.usb
@@ -262,9 +347,12 @@ final class HealthCheckViewModel: ObservableObject {
         
         self.activeProtocol = metrics.protocolStr
         self.isPingSuccessful = metrics.pingSuccess
+        self.tcpReachability = metrics.tcpReachability
+        self.remotePairingVerification = metrics.pairingVerified
+        self.tunnelEstablished = metrics.tunnelEstablished
         
         self.isDDIMounted = metrics.ddi
-        self.isPairingFileVerified = metrics.pairingVerified
+        self.isPairingFileVerified = metrics.pairingVerified == true
         self.isRPPairing = metrics.isRpPairing
         self.isPairingFileLoaded = metrics.isPairingLoaded
         

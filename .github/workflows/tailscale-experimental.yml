@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - feature/tailscale-transport
+  pull_request:
+    branches:
+      - feature/tailscale-transport
   workflow_dispatch:
 
 concurrency:
@@ -15,6 +18,7 @@ permissions:
 
 jobs:
   build:
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.ref == 'feature/tailscale-cellular' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: xcode-27
     timeout-minutes: 180
     steps:
@@ -82,6 +86,32 @@ jobs:
             "Verify iDevice framework cache" \
             python3 scripts/ci/framework_cache.py verify idevice --cache-hit "$FRAMEWORK_CACHE_HIT"
 
+      - name: Restore TailscaleKit framework cache
+        id: restore_tailscale
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: build/experimental-framework-cache/tailscale
+          key: ${{ steps.framework_fingerprints.outputs.tailscale_key }}
+
+      - name: Verify and install cached TailscaleKit framework
+        id: verify_tailscale
+        env:
+          FRAMEWORK_CACHE_HIT: ${{ steps.restore_tailscale.outputs.cache-hit }}
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Verify TailscaleKit framework cache" \
+            python3 scripts/ci/framework_cache.py verify tailscale --cache-hit "$FRAMEWORK_CACHE_HIT"
+
+      - name: Require existing framework caches for cellular branch
+        if: (github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'feature/tailscale-cellular' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tailscale-cellular')
+        env:
+          IDEVICE_CACHE_VALID: ${{ steps.verify_idevice.outputs.valid }}
+          TAILSCALE_CACHE_VALID: ${{ steps.verify_tailscale.outputs.valid }}
+        run: |
+          test "$IDEVICE_CACHE_VALID" = 'true'
+          test "$TAILSCALE_CACHE_VALID" = 'true'
+
       - name: Build iDevice iOS ARM64 framework
         if: steps.verify_idevice.outputs.valid != 'true'
         run: |
@@ -101,23 +131,6 @@ jobs:
         with:
           path: build/experimental-framework-cache/idevice
           key: ${{ steps.framework_fingerprints.outputs.idevice_key }}
-
-      - name: Restore TailscaleKit framework cache
-        id: restore_tailscale
-        uses: actions/cache/restore@v4
-        continue-on-error: true
-        with:
-          path: build/experimental-framework-cache/tailscale
-          key: ${{ steps.framework_fingerprints.outputs.tailscale_key }}
-
-      - name: Verify and install cached TailscaleKit framework
-        id: verify_tailscale
-        env:
-          FRAMEWORK_CACHE_HIT: ${{ steps.restore_tailscale.outputs.cache-hit }}
-        run: |
-          bash scripts/ci/timed-stage.sh \
-            "Verify TailscaleKit framework cache" \
-            python3 scripts/ci/framework_cache.py verify tailscale --cache-hit "$FRAMEWORK_CACHE_HIT"
 
       - name: Build TailscaleKit iOS ARM64 framework
         if: steps.verify_tailscale.outputs.valid != 'true'

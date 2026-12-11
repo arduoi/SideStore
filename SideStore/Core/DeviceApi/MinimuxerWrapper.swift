@@ -220,8 +220,9 @@ public func isMinimuxerReady() async -> Result<Bool, MinimuxerError> {
         return .failure(.notReachable("Embedded Tailscale is supported on iOS only."))
     }
     #endif
-    let isEnabled = CellularRefreshManager.shared.isEnabled
-    return await minimuxer.core.isReady(withNetworkCheck: !isEnabled)
+    let withNetworkCheck = !ConnectionConfig.shared.useTailscaleTransport
+        && !CellularRefreshManager.shared.isEnabled
+    return await minimuxer.core.isReady(withNetworkCheck: withNetworkCheck)
 }
 
 public func ensureMinimuxerReady() async throws {
@@ -241,12 +242,14 @@ public func ensureMinimuxerReady() async throws {
         throw OperationError.notReachable(reason: "Embedded Tailscale is supported on iOS only.")
     }
     #endif
-    if CellularRefreshManager.shared.isEnabled && UserDefaults.standard.enableEMPforWireguard {
+    let usesCellularRefresh = CellularRefreshManager.shared.isEnabled
+        && !ConnectionConfig.shared.useTailscaleTransport
+    if usesCellularRefresh && UserDefaults.standard.enableEMPforWireguard {
         throw OperationError.invalidVPN(
             reason: "WireGuard VPN is not supported with Cellular Refresh because iOS pauses the WireGuard tunnel when cellular data is toggled off."
         )
     }
-    if !CellularRefreshManager.shared.isEnabled {
+    if !usesCellularRefresh {
         try await withRemotePairingRetry {
             if case .failure(let error) = await isMinimuxerReady() {
                 throw error.asOperationError

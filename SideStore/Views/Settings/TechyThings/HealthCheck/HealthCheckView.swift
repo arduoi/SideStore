@@ -57,41 +57,80 @@ struct HealthCheckView: View {
             
             // Section 2: Core Dependencies
             Section(header: Text("Core Requirements")) {
-                DependencyRow(
-                    title: "Network Connectivity",
-                    subtitle: viewModel.networkSatisfied == nil ? "Unknown" : (viewModel.isWifiSatisfied ? "Wi-Fi Active" : "No Connection"),
-                    isSatisfied: viewModel.networkSatisfied
-                )
-                
-                if viewModel.connectionMode == .localVPN {
+                if viewModel.isEmbeddedTailscaleTransport {
                     DependencyRow(
-                        title: "VPN Tunnel (utun)",
-                        subtitle: viewModel.vpnSatisfied == nil ? "Unknown" : (viewModel.isUTunAvailable ? "Connected" : "Disconnected"),
-                        isSatisfied: viewModel.vpnSatisfied
+                        title: "Cellular Availability",
+                        subtitle: viewModel.isCellularAvailable == nil ? "Checking" : (viewModel.isCellularAvailable == true ? "Available" : "Not active"),
+                        isSatisfied: viewModel.isCellularAvailable,
+                        isOptional: true
                     )
-                    
-                    if !viewModel.isRPPairing {
-                        if #available(iOS 26.4, *) {
-                            DependencyRow(
-                                title: "IPSec/IKEv2 Tunnel",
-                                subtitle: viewModel.ipsecSatisfied == nil ? "Unknown" : (viewModel.isIKEv2IPSecAvailable ? "Connected" : "Disconnected"),
-                                isSatisfied: viewModel.ipsecSatisfied
-                            )
+                    DependencyRow(
+                        title: "Network Path",
+                        subtitle: viewModel.networkPathDescription,
+                        isSatisfied: viewModel.networkPathAvailable
+                    )
+                    DependencyRow(
+                        title: "TCP Reachability (authenticated SOCKS5)",
+                        subtitle: !viewModel.isSocks5ProxyConfigured
+                            ? "SOCKS5 transport is not ready"
+                            : viewModel.tcpReachability == true
+                                ? "Endpoint reachable through SOCKS5"
+                                : viewModel.tcpReachability == false ? "TCP probe failed" : "Probe not run",
+                        isSatisfied: viewModel.tcpReachability
+                    )
+                    DependencyRow(
+                        title: "Remote Pairing Verification",
+                        subtitle: !viewModel.isRPPairing
+                            ? "Select Remote Pairing as the pairing protocol"
+                            : viewModel.remotePairingVerification == true
+                                ? "Verified by a live device request"
+                                : viewModel.remotePairingVerification == false ? "Verification failed" : "Not attempted",
+                        isSatisfied: viewModel.remotePairingVerification
+                    )
+                    DependencyRow(
+                        title: "TLS-PSK/CDTunnel Establishment",
+                        subtitle: viewModel.tunnelEstablished == true
+                            ? "Tunnel established and Minimuxer ready"
+                            : viewModel.tunnelEstablished == false ? "Tunnel not established" : "Not tested",
+                        isSatisfied: viewModel.tunnelEstablished
+                    )
+                } else {
+                    DependencyRow(
+                        title: "Network Connectivity",
+                        subtitle: viewModel.networkSatisfied == nil ? "Unknown" : (viewModel.isWifiSatisfied ? "Wi-Fi Active" : "No Connection"),
+                        isSatisfied: viewModel.networkSatisfied
+                    )
+
+                    if viewModel.connectionMode == .localVPN {
+                        DependencyRow(
+                            title: "VPN Tunnel (utun)",
+                            subtitle: viewModel.vpnSatisfied == nil ? "Unknown" : (viewModel.isUTunAvailable ? "Connected" : "Disconnected"),
+                            isSatisfied: viewModel.vpnSatisfied
+                        )
+
+                        if !viewModel.isRPPairing {
+                            if #available(iOS 26.4, *) {
+                                DependencyRow(
+                                    title: "IPSec/IKEv2 Tunnel",
+                                    subtitle: viewModel.ipsecSatisfied == nil ? "Unknown" : (viewModel.isIKEv2IPSecAvailable ? "Connected" : "Disconnected"),
+                                    isSatisfied: viewModel.ipsecSatisfied
+                                )
+                            }
                         }
                     }
+
+                    DependencyRow(
+                        title: "Device Reachability (Ping)",
+                        subtitle: viewModel.pingSatisfied == nil ? "Unknown" : (viewModel.isPingSuccessful ? "Reachable" : "Unreachable"),
+                        isSatisfied: viewModel.pingSatisfied
+                    )
+
+                    DependencyRow(
+                        title: "Pairing file",
+                        subtitle: viewModel.isPairingFileVerified ? "Verified" : (viewModel.isPairingFileLoaded ? "Loaded (Connection down)" : "Unverified / Missing"),
+                        isSatisfied: viewModel.pairingSatisfied
+                    )
                 }
-                
-                DependencyRow(
-                    title: "Device Reachability (Ping)",
-                    subtitle: viewModel.pingSatisfied == nil ? "Unknown" : (viewModel.isPingSuccessful ? "Reachable" : "Unreachable"),
-                    isSatisfied: viewModel.pingSatisfied
-                )
-                
-                DependencyRow(
-                    title: "Pairing file",
-                    subtitle: viewModel.isPairingFileVerified ? "Verified" : (viewModel.isPairingFileLoaded ? "Loaded (Connection down)" : "Unverified / Missing"),
-                    isSatisfied: viewModel.pairingSatisfied
-                )
             }
             
             // Section 3: JIT Dependencies
