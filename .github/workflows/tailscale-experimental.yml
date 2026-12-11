@@ -1,6 +1,9 @@
 name: Experimental SideStore Tailscale IPA
 
 on:
+  push:
+    branches:
+      - feature/tailscale-transport
   workflow_dispatch:
 
 concurrency:
