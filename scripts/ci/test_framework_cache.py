@@ -56,10 +56,19 @@ class FrameworkCacheTests(unittest.TestCase):
         cache.write_json(cache.cached_manifest_path("idevice"), {"revision": "current"})
         self.make_framework(cache.cached_framework_path("idevice"))
 
-        with patch.object(cache, "run_output", return_value="arm64"):
+        with patch.object(cache, "run_output", return_value="arm64"), patch.object(
+            cache, "write_github_output"
+        ) as output:
             cache.verify("idevice", cache_hit=True)
 
+        output.assert_called_once_with("valid", "true")
         self.assertTrue(cache.COMPONENTS["idevice"]["framework_destination"].is_dir())
+
+    def test_cache_miss_requests_source_build(self) -> None:
+        with patch.object(cache, "write_github_output") as output:
+            cache.verify("idevice", cache_hit=False)
+
+        output.assert_called_once_with("valid", "false")
 
     def test_stale_manifest_is_rejected_before_install(self) -> None:
         cache_dir = cache.cache_directory("idevice")
@@ -67,10 +76,25 @@ class FrameworkCacheTests(unittest.TestCase):
         cache.write_json(cache.cached_manifest_path("idevice"), {"revision": "stale"})
         self.make_framework(cache.cached_framework_path("idevice"))
 
-        with self.assertRaisesRegex(RuntimeError, "refusing stale framework"):
+        with patch.object(cache, "write_github_output") as output:
             cache.verify("idevice", cache_hit=True)
 
+        output.assert_called_once_with("valid", "false")
         self.assertFalse(cache.COMPONENTS["idevice"]["framework_destination"].exists())
+        self.assertFalse(cache.cache_directory("idevice").exists())
+
+    def test_bad_cached_architecture_is_rejected_and_rebuilt(self) -> None:
+        cache_dir = cache.cache_directory("idevice")
+        cache_dir.mkdir(parents=True)
+        cache.write_json(cache.cached_manifest_path("idevice"), {"revision": "current"})
+        self.make_framework(cache.cached_framework_path("idevice"), architectures=["arm64", "x86_64"])
+
+        with patch.object(cache, "write_github_output") as output:
+            cache.verify("idevice", cache_hit=True)
+
+        output.assert_called_once_with("valid", "false")
+        self.assertFalse(cache.COMPONENTS["idevice"]["framework_destination"].exists())
+        self.assertFalse(cache.cache_directory("idevice").exists())
 
     def test_simulator_or_universal_slice_is_rejected(self) -> None:
         framework = self.root / "universal.xcframework"

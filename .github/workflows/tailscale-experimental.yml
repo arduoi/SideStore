@@ -74,6 +74,7 @@ jobs:
           key: ${{ steps.framework_fingerprints.outputs.idevice_key }}
 
       - name: Verify and install cached iDevice framework
+        id: verify_idevice
         env:
           FRAMEWORK_CACHE_HIT: ${{ steps.restore_idevice.outputs.cache-hit }}
         run: |
@@ -82,12 +83,12 @@ jobs:
             python3 scripts/ci/framework_cache.py verify idevice --cache-hit "$FRAMEWORK_CACHE_HIT"
 
       - name: Build iDevice iOS ARM64 framework
-        if: steps.restore_idevice.outputs.cache-hit != 'true'
+        if: steps.verify_idevice.outputs.valid != 'true'
         run: |
           bash Dependencies/minimuxer/scripts/build-idevice-xcframework.sh --ios-device-only
 
       - name: Stage and verify iDevice framework cache
-        if: steps.restore_idevice.outputs.cache-hit != 'true'
+        if: steps.verify_idevice.outputs.valid != 'true'
         run: |
           bash scripts/ci/timed-stage.sh \
             "Stage iDevice framework cache" \
@@ -110,6 +111,7 @@ jobs:
           key: ${{ steps.framework_fingerprints.outputs.tailscale_key }}
 
       - name: Verify and install cached TailscaleKit framework
+        id: verify_tailscale
         env:
           FRAMEWORK_CACHE_HIT: ${{ steps.restore_tailscale.outputs.cache-hit }}
         run: |
@@ -118,12 +120,12 @@ jobs:
             python3 scripts/ci/framework_cache.py verify tailscale --cache-hit "$FRAMEWORK_CACHE_HIT"
 
       - name: Build TailscaleKit iOS ARM64 framework
-        if: steps.restore_tailscale.outputs.cache-hit != 'true'
+        if: steps.verify_tailscale.outputs.valid != 'true'
         run: |
           bash scripts/tailscale/build-tailscalekit.sh --ios-device-only
 
       - name: Stage and verify TailscaleKit framework cache
-        if: steps.restore_tailscale.outputs.cache-hit != 'true'
+        if: steps.verify_tailscale.outputs.valid != 'true'
         run: |
           bash scripts/ci/timed-stage.sh \
             "Stage TailscaleKit framework cache" \
@@ -160,6 +162,8 @@ jobs:
           TAILSCALE_CACHE_KEY: ${{ steps.framework_fingerprints.outputs.tailscale_key }}
           IDEVICE_CACHE_HIT: ${{ steps.restore_idevice.outputs.cache-hit }}
           TAILSCALE_CACHE_HIT: ${{ steps.restore_tailscale.outputs.cache-hit }}
+          IDEVICE_CACHE_VALID: ${{ steps.verify_idevice.outputs.valid }}
+          TAILSCALE_CACHE_VALID: ${{ steps.verify_tailscale.outputs.valid }}
         run: |
           test -s SideStore.ipa
           shasum -a 256 SideStore.ipa > SideStore.ipa.sha256
@@ -169,8 +173,10 @@ jobs:
             printf 'ipa_sha256=%s\n' "$(awk '{print $1}' SideStore.ipa.sha256)"
             printf 'idevice_cache_key=%s\n' "$IDEVICE_CACHE_KEY"
             printf 'idevice_cache_hit=%s\n' "$IDEVICE_CACHE_HIT"
+            printf 'idevice_cache_valid=%s\n' "$IDEVICE_CACHE_VALID"
             printf 'tailscale_cache_key=%s\n' "$TAILSCALE_CACHE_KEY"
             printf 'tailscale_cache_hit=%s\n' "$TAILSCALE_CACHE_HIT"
+            printf 'tailscale_cache_valid=%s\n' "$TAILSCALE_CACHE_VALID"
           } > build-artifact-metadata.txt
           cat SideStore.ipa.sha256
           cat build-artifact-metadata.txt

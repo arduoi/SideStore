@@ -311,20 +311,32 @@ def fingerprint() -> None:
 def verify(component: str, cache_hit: bool) -> None:
     if not cache_hit:
         print(f"{component}: exact-key cache miss; framework will be built")
+        write_github_output("valid", "false")
         return
 
-    expected = expected_manifest(component)
-    manifest_path = cached_manifest_path(component)
-    if not manifest_path.is_file():
-        raise RuntimeError(f"Cache hit without manifest; refusing to use cache: {manifest_path}")
-    cached = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if cached != expected:
-        raise RuntimeError(
-            f"Cached {component} manifest does not match exact current inputs; refusing stale framework"
-        )
-    verify_xcframework(component, cached_framework_path(component))
-    install_cached_framework(component)
+    try:
+        expected = expected_manifest(component)
+        manifest_path = cached_manifest_path(component)
+        if not manifest_path.is_file():
+            raise RuntimeError(f"Cache hit without manifest: {manifest_path}")
+        cached = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if cached != expected:
+            raise RuntimeError("cache manifest does not match exact current inputs")
+        verify_xcframework(component, cached_framework_path(component))
+        install_cached_framework(component)
+    except Exception as error:
+        print(f"::warning::{component} cache rejected; rebuilding from pinned source ({type(error).__name__})")
+        shutil.rmtree(cache_directory(component), ignore_errors=True)
+        destination = COMPONENTS[component]["framework_destination"]
+        if destination.is_symlink() or destination.is_file():
+            destination.unlink(missing_ok=True)
+        elif destination.exists():
+            shutil.rmtree(destination)
+        write_github_output("valid", "false")
+        return
+
     print(f"{component}: exact-key cache verified and installed")
+    write_github_output("valid", "true")
 
 
 def stage(component: str) -> None:
