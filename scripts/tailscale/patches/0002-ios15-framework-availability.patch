@@ -16,3 +16,13 @@ index 0000000..0000000 100644
      static func tailscaleSession(_ node: TailscaleNode) async throws -> (URLSessionConfiguration, TailscaleNode.LoopbackConfig) {
          let session  = URLSessionConfiguration.default
          let config = try await session.proxyVia(node)
+
+diff --git a/swift/TailscaleKit/LocalAPI/LocalAPIClient.swift b/swift/TailscaleKit/LocalAPI/LocalAPIClient.swift
+index 0000000..0000000 100644
+--- a/swift/TailscaleKit/LocalAPI/LocalAPIClient.swift
++++ b/swift/TailscaleKit/LocalAPI/LocalAPIClient.swift
+@@ -18,2 +18,3 @@
+-public actor LocalAPIClient {
++@available(iOS 17.0, macOS 14.0, *)
++public actor LocalAPIClient {
+     enum HTTPMethod: String {

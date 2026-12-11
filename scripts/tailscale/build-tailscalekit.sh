@@ -72,11 +72,11 @@ if [ -d "$SCRIPT_DIR/patches" ]; then
   for patch in "$SCRIPT_DIR"/patches/*.patch; do
     [ -e "$patch" ] || continue
     name="$(basename "$patch")"
-    if git -C "$LIBTAILSCALE_DIR" apply --check "$patch" 2>/dev/null; then
+    if git -C "$LIBTAILSCALE_DIR" apply --reverse --check "$patch" 2>/dev/null; then
+      echo "--- Patch already applied, skipping: $name ---"
+    elif git -C "$LIBTAILSCALE_DIR" apply --check "$patch" 2>/dev/null; then
       git -C "$LIBTAILSCALE_DIR" apply "$patch"
       echo "--- Applied patch: $name ---"
-    elif git -C "$LIBTAILSCALE_DIR" apply --reverse --check "$patch" 2>/dev/null; then
-      echo "--- Patch already applied, skipping: $name ---"
     else
       echo "ERROR: patch does not apply to vendor/libtailscale: $name"
       echo "Upstream libtailscale has changed underneath it. Decide which case this is:"

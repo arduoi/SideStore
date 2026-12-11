@@ -11,7 +11,7 @@ This branch adds an **app-scoped** Tailscale userspace node for Remote Pairing. 
 
 The target is entered in **Settings → Advanced → Connection Config**. Supply the official iPhone Tailscale IP and RemotePairing port, and select **Remote Pairing** as SideStore's preferred pairing protocol. Bonjour discovery is local-network scoped, so it is not used to find the port across the tailnet. The experimental transport currently supports the `idevice` gateway with a Remote Pairing pairing file. The SOCKS endpoint, port and password come from the running node at runtime; TailscaleKit specifies the fixed SOCKS username `tsnet`. Do not copy proxy credentials into settings.
 
-The generated TailscaleKit XCFramework is built with an iOS 15 minimum so merely embedding it does not raise SideStore's existing iOS 15 floor. The optional URLSession proxy helpers are availability-annotated for iOS 17/macOS 14; the experimental SideStore controls remain gated to iOS 17 or later. Existing iOS 15 connection modes remain available, although physical launch compatibility on iOS 15 is still unverified.
+The generated TailscaleKit XCFramework is built with an iOS 15 minimum so merely embedding it does not raise SideStore's existing iOS 15 floor. The optional URLSession proxy helpers and the LocalAPI client are availability-annotated for iOS 17/macOS 14; the experimental SideStore controls remain gated to iOS 17 or later. Existing iOS 15 connection modes remain available, although physical launch compatibility on iOS 15 is still unverified.
 
 ## Build and artifact
 

@@ -9,11 +9,11 @@ MINIMUXER_PATCH="$ROOT/patches/minimuxer-tailscale.patch"
 
 apply_patch_once() {
     local repo="$1" patch_file="$2" name="$3"
-    if git -C "$repo" apply --check "$patch_file"; then
+    if git -C "$repo" apply --reverse --check "$patch_file" 2>/dev/null; then
+        echo "$name patch already applied"
+    elif git -C "$repo" apply --check "$patch_file" 2>/dev/null; then
         git -C "$repo" apply "$patch_file"
         echo "Applied $name patch"
-    elif git -C "$repo" apply --reverse --check "$patch_file"; then
-        echo "$name patch already applied"
     else
         echo "ERROR: $name patch no longer applies to its pinned submodule" >&2
         exit 1
