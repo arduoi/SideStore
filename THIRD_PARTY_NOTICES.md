@@ -46,4 +46,4 @@ THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR I
 
 ## Modified dependency sources
 
-The `feature/tailscale-transport` branches in the `arduoi/idevice` and `arduoi/minimuxer` forks contain the modified dependency sources; the SideStore parent pins their commits as gitlinks. `patches/minimuxer-tailscale.patch` and `patches/idevice-tailscale.patch` mirror those deltas for review and idempotent build verification. The manually triggered workflow builds the modified IDevice XCFramework from source before building SideStore and does not consume the unmodified upstream IDevice binary.
+The `feature/tailscale-transport` branches in the `arduoi/idevice` and `arduoi/minimuxer` forks contain the committed transport and gateway changes. The Minimuxer fork pins the exact idevice source revision as a nested git submodule; SideStore pins the Minimuxer revision as its submodule. The experimental workflow builds IDevice from that pinned source and TailscaleKit before building SideStore, without consuming the unmodified upstream IDevice binary or applying parent-side transport patches.

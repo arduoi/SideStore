@@ -9,10 +9,6 @@
 	url = https://github.com/SideStore/SideSign
 	branch = main
 
-[submodule "Dependencies/idevice-source"]
-	path = Dependencies/idevice-source
-	url = https://github.com/arduoi/idevice.git
-	branch = feature/tailscale-transport
 [submodule "Dependencies/libtailscale"]
 	path = Dependencies/libtailscale
 	url = https://github.com/tailscale/libtailscale.git

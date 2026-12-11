@@ -49,7 +49,7 @@ jobs:
           echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
           cargo install --locked bindgen-cli
 
-      - name: Build patched dependencies from source
+      - name: Build pinned dependency chain from source
         run: bash scripts/prepare-experimental-build.sh
 
       - name: Build unsigned iLoader-compatible IPA
