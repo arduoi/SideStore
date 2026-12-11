@@ -8,6 +8,7 @@
 
 import SwiftUI
 import Combine
+import Minimuxer
 
 final class ConnectionConfig: ObservableObject {
     static let shared = ConnectionConfig()
@@ -36,6 +37,21 @@ final class ConnectionConfig: ObservableObject {
 
     @Published var useLocalVPN: Bool = useLocalVPNStorage {
         didSet { Self.useLocalVPNStorage = useLocalVPN }
+    }
+
+    @Published var useTailscaleTransport: Bool = UserDefaults.standard.useTailscaleTransport {
+        didSet { UserDefaults.standard.useTailscaleTransport = useTailscaleTransport }
+    }
+
+    @Published var tailscaleTargetIp: String = UserDefaults.standard.tailscaleTargetIp ?? "" {
+        didSet { UserDefaults.standard.tailscaleTargetIp = tailscaleTargetIp }
+    }
+
+    /// Runtime-only tsnet SOCKS endpoint and credential; never persisted.
+    @Published var tailscaleProxyConfiguration: Socks5ProxyConfiguration?
+
+    var activeRemoteEndpointIp: String {
+        useTailscaleTransport ? tailscaleTargetIp : remoteServerIp
     }
 
     @Published var wireguardServerHost: String = wireguardServerHostStorage {
@@ -99,6 +115,16 @@ final class ConnectionConfig: ObservableObject {
 }
 
 extension UserDefaults {
+    @objc var useTailscaleTransport: Bool {
+        get { bool(forKey: "UseTailscaleTransport") }
+        set { set(newValue, forKey: "UseTailscaleTransport") }
+    }
+
+    @objc var tailscaleTargetIp: String? {
+        get { string(forKey: "TailscaleTargetIp") }
+        set { set(newValue, forKey: "TailscaleTargetIp") }
+    }
+
     @objc var tunnelOverridePeerIp: String? {
         get { self.string(forKey: "TunnelOverridePeerIp") }
         set { self.set(newValue, forKey: "TunnelOverridePeerIp") }

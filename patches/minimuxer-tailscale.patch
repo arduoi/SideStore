@@ -1,0 +1,260 @@
+diff --git a/DeviceGateway/BaseDeviceGateway.swift b/DeviceGateway/BaseDeviceGateway.swift
+index 2501584..642ae28 100644
+--- a/DeviceGateway/BaseDeviceGateway.swift
++++ b/DeviceGateway/BaseDeviceGateway.swift
+@@ -33,6 +33,7 @@ open class BaseDeviceGateway: @unchecked Sendable {
+     }
+ 
+     public package(set) var deviceEndpointIp: String? = nil
++    public package(set) var socks5ProxyConfiguration: Socks5ProxyConfiguration? = nil
+     public package(set) var isInitialized: Bool = false
+     private var protocolPorts: [PairingProtocol: UInt16] = [:]
+ 
+@@ -79,6 +80,16 @@ open class BaseDeviceGateway: @unchecked Sendable {
+         invalidateConnection()
+     }
+ 
++    public func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?) {
++        guard socks5ProxyConfiguration != configuration else { return }
++        socks5ProxyConfiguration = configuration
++        invalidateConnection()
++    }
++
++    open func testDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> Bool {
++        NetworkUtils.testTCP(ip: ip, port: port, timeoutMs: timeoutMs)
++    }
++
+     open func setLogging(_ enabled: Bool) {
+         DeviceGatewayLogging.setLogging(enabled)
+         debugLog("[\(logTag)] setLogging(\(enabled)) called")
+diff --git a/DeviceGateway/DeviceGatewayAPI.swift b/DeviceGateway/DeviceGatewayAPI.swift
+index 0a581fb..055f13c 100644
+--- a/DeviceGateway/DeviceGatewayAPI.swift
++++ b/DeviceGateway/DeviceGatewayAPI.swift
+@@ -23,6 +23,21 @@ public struct PairedDeviceRecord: Sendable {
+     }
+ }
+ 
++/// Authenticated loopback SOCKS5 endpoint used by an injected app-scoped transport.
++public struct Socks5ProxyConfiguration: Sendable, Equatable {
++    public let address: String
++    public let port: UInt16
++    public let username: String
++    public let password: String
++
++    public init(address: String, port: UInt16, username: String, password: String) {
++        self.address = address
++        self.port = port
++        self.username = username
++        self.password = password
++    }
++}
++
+ public protocol DeviceGatewayAPI: AnyObject, Sendable {
+     var requiresUsbmuxd: Bool { get }
+     var pairingFileType: PairingProtocol { get }
+@@ -35,6 +50,8 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
+     func start(pairingFileContent: String, preferred: PairingProtocol?) async throws
+     func stop() async throws
+     func setDeviceEndpointIp(_ ip: String?)
++    func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?)
++    func testDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> Bool
+     func setLogging(_ enabled: Bool)
+ 
+     func fetchUDID() async throws -> String
+diff --git a/DeviceGateway/Package.swift b/DeviceGateway/Package.swift
+index e71fb03..186198f 100644
+--- a/DeviceGateway/Package.swift
++++ b/DeviceGateway/Package.swift
+@@ -40,8 +40,7 @@ let package = Package(
+     targets: [
+          .binaryTarget(
+              name: "IDevice",
+-             url: "https://github.com/SideStore/idevice/releases/download/v0.1.68-ss-3e55c84/idevice-xcframework-v0.1.68-ss-3e55c84.zip#DeviceGateway",
+-             checksum: "445702d53942597deb4cdec2c4122d16a3f4ac124ce26cd75b68dab3dad92416"
++             path: "IDevice.xcframework"
+          ),
+ //        .binaryTarget(
+ //            name: "IDevice",
+diff --git a/DeviceGateway/idevice/IdeviceGateway.swift b/DeviceGateway/idevice/IdeviceGateway.swift
+index e9310d0..044781e 100644
+--- a/DeviceGateway/idevice/IdeviceGateway.swift
++++ b/DeviceGateway/idevice/IdeviceGateway.swift
+@@ -239,6 +239,38 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
+         }
+     }
+ 
++    public override func testDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> Bool {
++        guard let proxy = socks5ProxyConfiguration else {
++            return super.testDeviceConnection(ip: ip, port: port, timeoutMs: timeoutMs)
++        }
++        var error: UnsafeMutablePointer<IdeviceFfiError>?
++        do {
++            try withSockaddr(ip: ip, port: port) { sockaddrPtr, sockaddrLen in
++                proxy.address.withCString { proxyAddress in
++                    proxy.username.withCString { proxyUsername in
++                        proxy.password.withCString { proxyPassword in
++                            error = idevice_tcp_probe_via_socks5(
++                                sockaddrPtr,
++                                sockaddrLen,
++                                proxyAddress,
++                                proxy.port,
++                                proxyUsername,
++                                proxyPassword
++                            )
++                        }
++                    }
++                }
++            }
++        } catch {
++            debugLog("[IdeviceGateway] SOCKS5 connectivity probe failed: \(error.localizedDescription)")
++            return false
++        }
++        guard let error else { return true }
++        debugLog("[IdeviceGateway] SOCKS5 connectivity probe failed: \(getErrorMessage(from: error))")
++        safeFreeError(error)
++        return false
++    }
++
+     private func ensureRPConnection() throws {
+         debugLog("[IdeviceGateway] ensureRPConnection() started, adapter: \(String(describing: adapter)), handshake: \(String(describing: handshake))")
+         if adapter != nil && handshake != nil {
+@@ -263,17 +295,41 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
+         verboseLog("[IdeviceGateway] ensureRPConnection() calling tunnel_create_rppairing_with_options with deviceEndpointIp: \(deviceEndpointIp):\(rpPort)")
+         try hostname.withCString { hostPtr in
+             try withSockaddr(ip: deviceEndpointIp, port: rpPort) { sockaddrPtr, sockaddrLen in
+-                err = tunnel_create_rppairing_with_options(
+-                    sockaddrPtr,
+-                    sockaddrLen,
+-                    hostPtr,
+-                    pairingFile,
+-                    false,
+-                    nil,
+-                    nil,
+-                    &adapter,
+-                    &handshake
+-                )
++                if let proxy = socks5ProxyConfiguration {
++                    proxy.address.withCString { proxyAddress in
++                        proxy.username.withCString { proxyUsername in
++                            proxy.password.withCString { proxyPassword in
++                                err = tunnel_create_rppairing_with_socks5_options(
++                                    sockaddrPtr,
++                                    sockaddrLen,
++                                    hostPtr,
++                                    pairingFile,
++                                    false,
++                                    proxyAddress,
++                                    proxy.port,
++                                    proxyUsername,
++                                    proxyPassword,
++                                    nil,
++                                    nil,
++                                    &adapter,
++                                    &handshake
++                                )
++                            }
++                        }
++                    }
++                } else {
++                    err = tunnel_create_rppairing_with_options(
++                        sockaddrPtr,
++                        sockaddrLen,
++                        hostPtr,
++                        pairingFile,
++                        false,
++                        nil,
++                        nil,
++                        &adapter,
++                        &handshake
++                    )
++                }
+             }
+         }
+ 
+diff --git a/Sources/MinimuxerApi.swift b/Sources/MinimuxerApi.swift
+index 419b667..5920d77 100644
+--- a/Sources/MinimuxerApi.swift
++++ b/Sources/MinimuxerApi.swift
+@@ -168,6 +168,7 @@ public protocol MinimuxerFacade: AnyObject, Sendable {
+     var gateway: any DeviceGatewayAPI { get }
+     @discardableResult
+     func set(_ params: MinimuxerParams) -> any MinimuxerFacade
++    func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?)
+ }
+ 
+ public enum GatewayBackend: String, Sendable, CaseIterable {
+@@ -197,6 +198,7 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
+     private static var currentDeviceProbeTimeout: Int = MinimuxerConstants.defaultTCPProbeTimeoutMs
+     private static var currentBackend: GatewayBackend = .idevice
+     private static var currentRemotePairingPort: UInt16 = MinimuxerConstants.remotePairingPort
++    private static var currentSocks5Proxy: Socks5ProxyConfiguration?
+     private static let lock = NSLock()
+ 
+     private init(
+@@ -222,6 +224,7 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
+             Self.currentBackend = newBackend
+             let newGateway = Self.makeGateway(for: newBackend)
+             newGateway.setPort(Self.currentRemotePairingPort, for: .rppairing)
++            newGateway.setSocks5Proxy(Self.currentSocks5Proxy)
+             self.deviceProvider.setGateway(newGateway)
+         }
+ 
+@@ -238,6 +241,14 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
+         return self
+     }
+ 
++    public func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?) {
++        Self.lock.lock()
++        defer { Self.lock.unlock() }
++        guard configuration != Self.currentSocks5Proxy else { return }
++        Self.currentSocks5Proxy = configuration
++        self.gateway.setSocks5Proxy(configuration)
++    }
++
+     private static func makeGateway(for backend: GatewayBackend) -> any DeviceGatewayAPI {
+         switch backend {
+             case .libimobiledevice:
+@@ -254,6 +265,7 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
+     ) -> Minimuxer {
+         let gateway = makeGateway(for: backend)
+         gateway.setPort(remotePairingPort, for: .rppairing)
++        gateway.setSocks5Proxy(currentSocks5Proxy)
+         let deviceProvider = DeviceProvider(gateway: gateway)
+ 
+         let emproxy = EMProxyImpl()
+diff --git a/Sources/MinimuxerImpl.swift b/Sources/MinimuxerImpl.swift
+index 4c05971..1056871 100644
+--- a/Sources/MinimuxerImpl.swift
++++ b/Sources/MinimuxerImpl.swift
+@@ -366,7 +366,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
+     }
+   
+     func testDeviceConnection(ifaddr: String, timeout: Int) -> Bool {
+-        return NetworkUtils.testTCP(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout)
++        return self.gateway.testDeviceConnection(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout)
+     }
+ 
+     private func ensureDDIMounted() async throws(MinimuxerError) {
+diff --git a/Sources/Services/DeviceConnectionManager.swift b/Sources/Services/DeviceConnectionManager.swift
+index 01b6e27..022b71d 100644
+--- a/Sources/Services/DeviceConnectionManager.swift
++++ b/Sources/Services/DeviceConnectionManager.swift
+@@ -70,7 +70,7 @@ actor DeviceConnectionManager {
+         }
+         let currentProtocol = gateway.pairingFileType
+         let currentPort = gateway.servicePort
+-        var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
++        var reachable = gateway.testDeviceConnection(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
+ 
+         if !reachable, let resolver = connectionConfigCache?.resolveServicePort {
+             let current = ServicePort(protocolType: currentProtocol, port: currentPort)
+@@ -78,7 +78,7 @@ actor DeviceConnectionManager {
+ 
+             if resolved.port != currentPort {
+                 // retry probe after resolving new target port
+-                let newPortReachable = NetworkUtils.testTCP(ip: ip, port: resolved.port, timeoutMs: deviceProbeTimeout)
++                let newPortReachable = gateway.testDeviceConnection(ip: ip, port: resolved.port, timeoutMs: deviceProbeTimeout)
+                 if newPortReachable {
+                     gateway.setPort(resolved.port, for: currentProtocol)
+                     reachable = true

@@ -78,6 +78,8 @@ release-notes.md
 !AGENTS.md
 !CLAUDE.md
 !GEMINI.md
+!TAILSCALE-EXPERIMENTAL.md
+!THIRD_PARTY_NOTICES.md
 *.log
 *.pdf
 *.txt
@@ -104,3 +106,7 @@ tmp
 
 scratch*.sh
 *.sh
+!scripts/prepare-experimental-build.sh
+!scripts/tailscale/build-tailscalekit.sh
+Dependencies/TailscaleKit.xcframework/
+Dependencies/minimuxer/DeviceGateway/IDevice.xcframework/

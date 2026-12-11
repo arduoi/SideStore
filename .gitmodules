@@ -2,10 +2,17 @@
 
 [submodule "Dependencies/minimuxer"]
     path = Dependencies/minimuxer
-    url = https://github.com/SideStore/minimuxer
-    branch = develop
+    url = https://github.com/arduoi/minimuxer.git
+    branch = feature/tailscale-transport
 [submodule "Dependencies/SideSign"]
 	path = Dependencies/SideSign
 	url = https://github.com/SideStore/SideSign
 	branch = main
 
+[submodule "Dependencies/idevice-source"]
+	path = Dependencies/idevice-source
+	url = https://github.com/arduoi/idevice.git
+	branch = feature/tailscale-transport
+[submodule "Dependencies/libtailscale"]
+	path = Dependencies/libtailscale
+	url = https://github.com/tailscale/libtailscale.git

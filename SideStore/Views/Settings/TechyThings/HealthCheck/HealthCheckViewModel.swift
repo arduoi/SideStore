@@ -101,7 +101,7 @@ final class HealthCheckViewModel: ObservableObject {
         let tunnelPeerIp = ConnectionConfig.shared.formattedTunnelPeer
         let overrideTunnelPeerIp = ConnectionConfig.shared.overrideTunnelPeerIp
         let overrideTunnelPeerEffective = ConnectionConfig.shared.overrideTunnelPeerReachable
-        let remoteServerIp = ConnectionConfig.shared.remoteServerIp
+        let remoteServerIp = ConnectionConfig.shared.activeRemoteEndpointIp
         let remotePeerIp = ConnectionConfig.shared.remotePeerIp
         let remoteReachable = ConnectionConfig.shared.remoteReachable
         

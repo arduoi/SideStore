@@ -1,0 +1,18 @@
+diff --git a/swift/TailscaleKit/URLSession+Tailscale.swift b/swift/TailscaleKit/URLSession+Tailscale.swift
+index 0000000..0000000 100644
+--- a/swift/TailscaleKit/URLSession+Tailscale.swift
++++ b/swift/TailscaleKit/URLSession+Tailscale.swift
+@@ -12,4 +12,5 @@ public extension URLSessionConfiguration {
+     ///
+     /// This can also be use to make requests to LocalAPI.  See LocalAPIClient
++    @available(iOS 17.0, macOS 14.0, *)
+     @discardableResult
+     func proxyVia(_ node: TailscaleNode) async throws -> TailscaleNode.LoopbackConfig {
+@@ -33,6 +33,7 @@ public extension URLSessionConfiguration {
+         return proxyConfig
+     }
+ 
++    @available(iOS 17.0, macOS 14.0, *)
+     static func tailscaleSession(_ node: TailscaleNode) async throws -> (URLSessionConfiguration, TailscaleNode.LoopbackConfig) {
+         let session  = URLSessionConfiguration.default
+         let config = try await session.proxyVia(node)

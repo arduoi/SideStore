@@ -43,6 +43,7 @@ public func syncMinimuxerBackendFromUserDefaults() {
         remotePairingPort: remotePairingPortCache,
         deviceProbeTimeout: deviceProbeTimeoutCache
     ))
+    minimuxer.setSocks5Proxy(ConnectionConfig.shared.tailscaleProxyConfiguration)
 }
 
 var minimuxer: any MinimuxerFacade {
@@ -64,6 +65,9 @@ private func resolveDiscoveredRemotePairingPort() async -> UInt16? {
     let overridePort = UserDefaults.standard.remotePairingPortOverride
     if overridePort > 0 && overridePort <= 65535 {
         return UInt16(overridePort)
+    }
+    guard !ConnectionConfig.shared.useTailscaleTransport else {
+        return nil
     }
     if let resolved = await BonjourDiscoveryManager.resolveFirstService(
         ofType: AppConstants.Minimuxer.remotePairingDaemonServiceType,
@@ -168,11 +172,11 @@ func bindConnectionConfig() async {
         setTunnelPeerSubnetMask: { value in Task { @MainActor in config.tunnelPeerSubnetMask = value } },
         setTunnelPeerReachable: { value in Task { @MainActor in config.tunnelPeerReachable = value } },
         setTunnelIfaceSubnetMask: { value in Task { @MainActor in config.tunnelIfaceSubnetMask = value } },
-        getRemoteServerIp: { config.remoteServerIp },
+        getRemoteServerIp: { config.activeRemoteEndpointIp },
         setRemoteReachable: { value in Task { @MainActor in config.remoteReachable = value } },
         getOverrideTunnelPeerIp: { config.overrideTunnelPeerIp },
         setOverrideTunnelPeerReachable: { value in Task { @MainActor in config.overrideTunnelPeerReachable = value } },
-        getConnectionMode: { config.useLocalVPN ? .localVPN : .remoteServer },
+        getConnectionMode: { config.useLocalVPN && !config.useTailscaleTransport ? .localVPN : .remoteServer },
         resolveServicePort: { failed in
             guard UserDefaults.standard.isAutoRetryRemotePairingPortEnabled else {
                 return failed
@@ -200,11 +204,43 @@ func getDeviceConnectionMode() async -> DeviceConnectionMode {
 }
 
 public func isMinimuxerReady() async -> Result<Bool, MinimuxerError> {
+    #if os(iOS)
+    if ConnectionConfig.shared.useTailscaleTransport {
+        guard #available(iOS 17.0, *) else {
+            return .failure(.notReachable("Embedded Tailscale requires iOS 17 or later."))
+        }
+        do {
+            try await TailscaleNodeManager.shared.startIfConfigured()
+        } catch {
+            return .failure(.notReachable("Embedded Tailscale failed: \(error.localizedDescription)"))
+        }
+    }
+    #else
+    if ConnectionConfig.shared.useTailscaleTransport {
+        return .failure(.notReachable("Embedded Tailscale is supported on iOS only."))
+    }
+    #endif
     let isEnabled = CellularRefreshManager.shared.isEnabled
     return await minimuxer.core.isReady(withNetworkCheck: !isEnabled)
 }
 
 public func ensureMinimuxerReady() async throws {
+    #if os(iOS)
+    if ConnectionConfig.shared.useTailscaleTransport {
+        guard #available(iOS 17.0, *) else {
+            throw OperationError.notReachable(reason: "Embedded Tailscale requires iOS 17 or later.")
+        }
+        do {
+            try await TailscaleNodeManager.shared.startIfConfigured()
+        } catch {
+            throw OperationError.notReachable(reason: "Embedded Tailscale failed: \(error.localizedDescription)")
+        }
+    }
+    #else
+    if ConnectionConfig.shared.useTailscaleTransport {
+        throw OperationError.notReachable(reason: "Embedded Tailscale is supported on iOS only.")
+    }
+    #endif
     if CellularRefreshManager.shared.isEnabled && UserDefaults.standard.enableEMPforWireguard {
         throw OperationError.invalidVPN(
             reason: "WireGuard VPN is not supported with Cellular Refresh because iOS pauses the WireGuard tunnel when cellular data is toggled off."

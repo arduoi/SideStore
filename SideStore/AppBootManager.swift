@@ -33,6 +33,7 @@ public final class AppBootManager {
     public nonisolated func startMinimuxer(pairingFile: String) async throws {
         debugLog("[AppBootManager] startMinimuxer() entered")
         defer { debugLog("[AppBootManager] startMinimuxer() exited") }
+        syncMinimuxerBackendFromUserDefaults()
         
         if UserDefaults.standard.enableEMPforWireguard {
             debugLog("[AppBootManager] Starting EMProxy before minimuxer...")
@@ -40,6 +41,20 @@ public final class AppBootManager {
         }
 
         let preferred = PairingFileManager.shared.preferredProtocol
+        #if os(iOS)
+        if ConnectionConfig.shared.useTailscaleTransport {
+            guard #available(iOS 17.0, *) else {
+                throw OperationError.notReachable(reason: "Embedded Tailscale requires iOS 17 or later.")
+            }
+            let activePairingProtocol = preferred ?? PairingFileManager.shared.persistedActiveProtocol
+            guard activePairingProtocol == .rppairing else {
+                throw OperationError.notReachable(reason: "Embedded Tailscale currently requires a Remote Pairing pairing file.")
+            }
+            // Install the runtime SOCKS route before minimuxer can start any device socket.
+            try await TailscaleNodeManager.shared.startIfConfigured()
+        }
+        #endif
+
         try await minimuxerStart(pairingFile, preferred: preferred)
         
         // Validate the pairing by trying to fetch the UDID

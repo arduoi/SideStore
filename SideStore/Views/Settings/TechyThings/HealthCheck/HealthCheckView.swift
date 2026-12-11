@@ -11,6 +11,7 @@ import Minimuxer
 
 struct HealthCheckView: View {
     @StateObject private var viewModel = HealthCheckViewModel()
+    @ObservedObject private var connectionConfig = ConnectionConfig.shared
     
     var body: some View {
         List {
@@ -28,8 +29,9 @@ struct HealthCheckView: View {
                                 .fontWeight(.bold)
                             Text(viewModel.connectionMode == .localVPN
                                  ? "All requirements met. Local device pairing & VPN tunnel active."
-                                 : "All requirements met. Local device pairing & Remote server connection active."
-                            )
+                                 : connectionConfig.useTailscaleTransport
+                                    ? "All requirements met. Pairing is using the embedded Tailscale transport."
+                                    : "All requirements met. Local device pairing & Remote server connection active.")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -107,7 +109,9 @@ struct HealthCheckView: View {
                 HStack {
                     Text("Connection Mode")
                     Spacer()
-                    Text(viewModel.connectionMode == .localVPN ? "Local VPN" : "Remote Server")
+                    Text(viewModel.connectionMode == .localVPN
+                         ? "Local VPN"
+                         : connectionConfig.useTailscaleTransport ? "Embedded Tailscale" : "Remote Server")
                         .foregroundColor(.secondary)
                 }
                 
@@ -129,6 +133,15 @@ struct HealthCheckView: View {
                     }
                 } else {
                     ConfigRow(label: "Remote Endpoint IP", value: viewModel.remoteServerIp.isEmpty ? nil : viewModel.remoteServerIp)
+                    #if os(iOS)
+                    if connectionConfig.useTailscaleTransport {
+                        if #available(iOS 17.0, *) {
+                            EmbeddedTailscaleHealthRow()
+                        } else {
+                            ConfigRow(label: "Embedded Tailscale", value: "Requires iOS 17 or later")
+                        }
+                    }
+                    #endif
                     HStack {
                         Text("Active Protocol")
                         Spacer()

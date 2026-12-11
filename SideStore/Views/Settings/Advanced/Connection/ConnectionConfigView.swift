@@ -58,6 +58,8 @@ struct ConnectionConfigView: View {
     @Environment(\.presentationMode) var presentationMode
     @ObservedObject private var config = ConnectionConfig.shared
     @State private var draftUseLocalVPN: Bool = ConnectionConfig.shared.useLocalVPN
+    @State private var draftUseTailscaleTransport: Bool = ConnectionConfig.shared.useTailscaleTransport
+    @State private var draftTailscaleTargetIp: String = ConnectionConfig.shared.tailscaleTargetIp
     @State private var draftOverrideTunnelPeerIp: String = ConnectionConfig.shared.overrideTunnelPeerIp
     @State private var draftRemoteServerIp: String = ConnectionConfig.shared.remoteServerIp
     @State private var draftRemotePairingPortOverride: String = ""
@@ -69,11 +71,30 @@ struct ConnectionConfigView: View {
     @State private var validationError: String?
     @State private var showValidationErrorAlert = false
 
+    private var embeddedTailscaleAvailable: Bool {
+        #if os(iOS)
+        if #available(iOS 17.0, *) { return true }
+        #endif
+        return false
+    }
+
     var body: some View {
         ZStack {
             List {
                 Section {
                     Toggle("Use Local VPN", isOn: $draftUseLocalVPN)
+                        .onChange(of: draftUseLocalVPN) { enabled in
+                            if enabled { draftUseTailscaleTransport = false }
+                        }
+                    Toggle("Use Embedded Tailscale", isOn: $draftUseTailscaleTransport)
+                        .disabled(!embeddedTailscaleAvailable)
+                        .onChange(of: draftUseTailscaleTransport) { enabled in
+                            if enabled { draftUseLocalVPN = false }
+                        }
+                    if !embeddedTailscaleAvailable {
+                        Text("Embedded Tailscale requires iOS 17 or later. Existing connection modes remain available.")
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 if draftUseLocalVPN {
@@ -125,6 +146,34 @@ struct ConnectionConfigView: View {
                             Text("Note: ")
                             Text("'Device IP' and 'RemotePair Port' are optional and if specified should match exactly as in the target VPN's config or Leave empty to prefer auto-discovery/default port \(String(AppConstants.Minimuxer.remotePairingPort)).")
                         }
+                    }
+                } else if draftUseTailscaleTransport {
+                    Section {
+                        networkConfigRow(
+                            label: "Official iPhone Tailscale IP",
+                            text: Binding<String?>(get: { draftTailscaleTargetIp }, set: { draftTailscaleTargetIp = $0 ?? "" }),
+                            editable: true
+                        )
+                        if minimuxer.gateway.pairingFileType == .rppairing {
+                            networkConfigRow(
+                                label: "RemotePair Port",
+                                text: Binding<String?>(get: { draftRemotePairingPortOverride }, set: { draftRemotePairingPortOverride = $0 ?? "" }),
+                                editable: true,
+                                isPort: true
+                            )
+                        }
+                        #if os(iOS)
+                        if #available(iOS 17.0, *) {
+                            EmbeddedTailscaleControls()
+                        } else {
+                            Text("Embedded Tailscale requires iOS 17 or later. Existing connection modes remain available.")
+                                .foregroundColor(.secondary)
+                        }
+                        #endif
+                    } header: {
+                        Text("Embedded Tailscale transport")
+                    } footer: {
+                        Text("Uses an app-scoped userspace node through an authenticated local SOCKS5 transport. It does not replace the official iPhone Tailscale VPN. Supply the official Tailscale IP and RemotePairing port.")
                     }
                 } else {
                     Section {
@@ -187,7 +236,9 @@ struct ConnectionConfigView: View {
             }
             .disabled(showConfirmDialog)
             .onAppear {
-                draftUseLocalVPN = config.useLocalVPN
+                draftUseLocalVPN = config.useLocalVPN && !config.useTailscaleTransport
+                draftUseTailscaleTransport = config.useTailscaleTransport && embeddedTailscaleAvailable
+                draftTailscaleTargetIp = config.tailscaleTargetIp
                 draftOverrideTunnelPeerIp = config.overrideTunnelPeerIp
                 draftRemoteServerIp = config.remoteServerIp
                 let portOverride = UserDefaults.standard.remotePairingPortOverride
@@ -268,6 +319,14 @@ struct ConnectionConfigView: View {
     private func validateInputs() -> String? {
         let acceptIPv6 = UserDefaults.standard.acceptIPv6ConnectionConfig
 
+        if draftUseTailscaleTransport {
+            let activePairingProtocol = PairingFileManager.shared.preferredProtocol
+                ?? PairingFileManager.shared.persistedActiveProtocol
+            guard activePairingProtocol == .rppairing else {
+                return "Embedded Tailscale currently requires a Remote Pairing pairing file. Select Remote Pairing in pairing settings."
+            }
+        }
+
         if draftUseLocalVPN {
             let overridePeer = draftOverrideTunnelPeerIp.trimmingCharacters(in: .whitespacesAndNewlines)
             if !overridePeer.isEmpty && isIPv6Address(overridePeer) {
@@ -279,9 +338,12 @@ struct ConnectionConfigView: View {
                 }
             }
         } else {
-            let remoteIp = draftRemoteServerIp.trimmingCharacters(in: .whitespacesAndNewlines)
+            let remoteIp = (draftUseTailscaleTransport ? draftTailscaleTargetIp : draftRemoteServerIp)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !remoteIp.isEmpty else {
-                return "Device IP is mandatory for Remote Endpoint mode."
+                return draftUseTailscaleTransport
+                    ? "The official iPhone Tailscale IP is required for Embedded Tailscale mode."
+                    : "Device IP is mandatory for Remote Endpoint mode."
             }
             if isIPv6Address(remoteIp) {
                 guard acceptIPv6 else {
@@ -294,6 +356,9 @@ struct ConnectionConfigView: View {
         }
         if minimuxer.gateway.pairingFileType == .rppairing {
             let portStr = draftRemotePairingPortOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            if draftUseTailscaleTransport && portStr.isEmpty {
+                return "RemotePair Port is required in Embedded Tailscale mode because Bonjour discovery does not cross the tailnet."
+            }
             if !portStr.isEmpty {
                 guard let port = UInt16(portStr), port > 0 else {
                     return "RemotePair Port must be a valid number between 1 and 65535 or left empty for auto-discovery."
@@ -326,9 +391,16 @@ struct ConnectionConfigView: View {
             self.showValidationErrorAlert = true
             return
         }
-        config.useLocalVPN = draftUseLocalVPN
+        config.useLocalVPN = draftUseLocalVPN && !draftUseTailscaleTransport
+        config.useTailscaleTransport = draftUseTailscaleTransport
+        config.tailscaleTargetIp = draftTailscaleTargetIp.trimmingCharacters(in: .whitespacesAndNewlines)
         config.overrideTunnelPeerIp = draftOverrideTunnelPeerIp
         config.remoteServerIp = draftRemoteServerIp
+        #if os(iOS)
+        if !draftUseTailscaleTransport, #available(iOS 17.0, *) {
+            await TailscaleNodeManager.shared.stop()
+        }
+        #endif
         config.wireguardServerHost = draftWireGuardServerHost.trimmingCharacters(in: .whitespaces)
         config.wireguardServerPort = UInt16(draftWireGuardServerPort)!
         if minimuxer.gateway.pairingFileType == .rppairing {
@@ -339,6 +411,22 @@ struct ConnectionConfigView: View {
                 UserDefaults.standard.remotePairingPortOverride = 0
             }
             syncMinimuxerBackendFromUserDefaults()
+            #if os(iOS)
+            if draftUseTailscaleTransport {
+                guard #available(iOS 17.0, *) else {
+                    self.validationError = "Embedded Tailscale requires iOS 17 or later."
+                    self.showValidationErrorAlert = true
+                    return
+                }
+                do {
+                    try await TailscaleNodeManager.shared.startIfConfigured()
+                } catch {
+                    self.validationError = error.localizedDescription
+                    self.showValidationErrorAlert = true
+                    return
+                }
+            }
+            #endif
             try? await fetchUDID(forceLive: true)
         }
         await bindConnectionConfig()
@@ -383,7 +471,7 @@ struct ConnectionConfigView: View {
                             proxy.wrappedValue = String(digits.prefix(5).filter { "0123456789".contains($0) })
                         }
                     } else {
-                        proxy.wrappedValue = newValue.filter { "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.:%_".contains($0) }
+                        proxy.wrappedValue = newValue.filter { "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.:%_-".contains($0) }
                     }
                 }
         }

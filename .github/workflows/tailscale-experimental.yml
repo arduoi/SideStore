@@ -1,0 +1,86 @@
+name: Experimental SideStore Tailscale IPA
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: tailscale-experimental-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Checkout pinned source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1.6.0
+        with:
+          xcode-version: '27.2'
+
+      - name: Set up Go from pinned libtailscale module
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: Dependencies/libtailscale/go.mod
+          cache: true
+          cache-dependency-path: Dependencies/libtailscale/go.sum
+
+      - name: Set up Rust and Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-tvos,aarch64-apple-tvos-sim,aarch64-apple-darwin
+          components: clippy,rustfmt
+
+      - name: Install build tools
+        run: |
+          brew install just ldid xcbeautify cmake openssl@3
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+          cargo install --locked bindgen-cli
+
+      - name: Build patched dependencies from source
+        run: bash scripts/prepare-experimental-build.sh
+
+      - name: Build unsigned iLoader-compatible IPA
+        run: python3 scripts/ci/workflow.py build
+
+      - name: Preserve build logs for diagnosis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-Tailscale-build-logs-${{ github.run_id }}
+          path: build/logs/build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Record source commit and IPA checksum
+        run: |
+          test -s SideStore.ipa
+          shasum -a 256 SideStore.ipa > SideStore.ipa.sha256
+          {
+            printf 'source_commit=%s\n' "$GITHUB_SHA"
+            printf 'source_ref=%s\n' "$GITHUB_REF"
+            printf 'ipa_sha256=%s\n' "$(awk '{print $1}' SideStore.ipa.sha256)"
+          } > build-artifact-metadata.txt
+          cat SideStore.ipa.sha256
+          cat build-artifact-metadata.txt
+
+      - name: Upload IPA and build provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-Tailscale-${{ github.sha }}
+          path: |
+            SideStore.ipa
+            SideStore.ipa.sha256
+            build-artifact-metadata.txt
+            SideStore.dSYMs.zip
+          if-no-files-found: error
+          retention-days: 30
