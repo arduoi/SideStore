@@ -108,5 +108,6 @@ scratch*.sh
 *.sh
 !scripts/prepare-experimental-build.sh
 !scripts/tailscale/build-tailscalekit.sh
+!scripts/ci/timed-stage.sh
 Dependencies/TailscaleKit.xcframework/
 Dependencies/minimuxer/DeviceGateway/IDevice.xcframework/

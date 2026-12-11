@@ -10,8 +10,8 @@ TAILSCALE_FRAMEWORK="$ROOT/Dependencies/TailscaleKit.xcframework"
     exit 1
 }
 
-bash "$MINIMUXER/scripts/build-idevice-xcframework.sh"
-bash "$ROOT/scripts/tailscale/build-tailscalekit.sh"
+bash "$MINIMUXER/scripts/build-idevice-xcframework.sh" --ios-device-only
+bash "$ROOT/scripts/tailscale/build-tailscalekit.sh" --ios-device-only
 
 [[ -d "$MINIMUXER/DeviceGateway/idevice-source/swift/IDevice.xcframework" ]] || {
     echo "ERROR: pinned IDevice.xcframework is missing after its source build" >&2

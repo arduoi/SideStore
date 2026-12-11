@@ -8,7 +8,7 @@ on:
 
 concurrency:
   group: tailscale-experimental-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -36,11 +36,10 @@ jobs:
           cache: true
           cache-dependency-path: Dependencies/libtailscale/go.sum
 
-      - name: Set up Rust and Apple targets
+      - name: Set up Rust for physical iOS ARM64
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-tvos,aarch64-apple-tvos-sim,aarch64-apple-darwin
-          components: clippy,rustfmt
+          targets: aarch64-apple-ios
 
       - name: Install build tools
         run: |
@@ -49,22 +48,118 @@ jobs:
           echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
           cargo install --locked bindgen-cli
 
-      - name: Build pinned dependency chain from source
-        run: bash scripts/prepare-experimental-build.sh
+      - name: Initialize build timing report
+        run: |
+          {
+            printf '## Experimental IPA build timings\n\n'
+            printf '| Stage | Duration | Result |\n|---|---:|---|\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test framework cache safety
+        run: python3 -B -m unittest scripts/ci/test_framework_cache.py
+
+      - name: Fingerprint exact framework inputs
+        id: framework_fingerprints
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Fingerprint exact framework inputs" \
+            python3 scripts/ci/framework_cache.py fingerprint
+
+      - name: Restore iDevice framework cache
+        id: restore_idevice
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: build/experimental-framework-cache/idevice
+          key: ${{ steps.framework_fingerprints.outputs.idevice_key }}
+
+      - name: Verify and install cached iDevice framework
+        env:
+          FRAMEWORK_CACHE_HIT: ${{ steps.restore_idevice.outputs.cache-hit }}
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Verify iDevice framework cache" \
+            python3 scripts/ci/framework_cache.py verify idevice --cache-hit "$FRAMEWORK_CACHE_HIT"
+
+      - name: Build iDevice iOS ARM64 framework
+        if: steps.restore_idevice.outputs.cache-hit != 'true'
+        run: |
+          bash Dependencies/minimuxer/scripts/build-idevice-xcframework.sh --ios-device-only
+
+      - name: Stage and verify iDevice framework cache
+        if: steps.restore_idevice.outputs.cache-hit != 'true'
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Stage iDevice framework cache" \
+            python3 scripts/ci/framework_cache.py stage idevice
+
+      - name: Save iDevice framework cache
+        if: steps.restore_idevice.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: build/experimental-framework-cache/idevice
+          key: ${{ steps.framework_fingerprints.outputs.idevice_key }}
+
+      - name: Restore TailscaleKit framework cache
+        id: restore_tailscale
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: build/experimental-framework-cache/tailscale
+          key: ${{ steps.framework_fingerprints.outputs.tailscale_key }}
+
+      - name: Verify and install cached TailscaleKit framework
+        env:
+          FRAMEWORK_CACHE_HIT: ${{ steps.restore_tailscale.outputs.cache-hit }}
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Verify TailscaleKit framework cache" \
+            python3 scripts/ci/framework_cache.py verify tailscale --cache-hit "$FRAMEWORK_CACHE_HIT"
+
+      - name: Build TailscaleKit iOS ARM64 framework
+        if: steps.restore_tailscale.outputs.cache-hit != 'true'
+        run: |
+          bash scripts/tailscale/build-tailscalekit.sh --ios-device-only
+
+      - name: Stage and verify TailscaleKit framework cache
+        if: steps.restore_tailscale.outputs.cache-hit != 'true'
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Stage TailscaleKit framework cache" \
+            python3 scripts/ci/framework_cache.py stage tailscale
+
+      - name: Save TailscaleKit framework cache
+        if: steps.restore_tailscale.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: build/experimental-framework-cache/tailscale
+          key: ${{ steps.framework_fingerprints.outputs.tailscale_key }}
 
       - name: Build unsigned iLoader-compatible IPA
-        run: python3 scripts/ci/workflow.py build
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Build unsigned iLoader-compatible IPA" \
+            python3 scripts/ci/workflow.py build
 
       - name: Preserve build logs for diagnosis
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: SideStore-Tailscale-build-logs-${{ github.run_id }}
-          path: build/logs/build.log
+          path: |
+            build/logs/build.log
+            build/experimental-framework-cache-inputs/*.json
           if-no-files-found: ignore
           retention-days: 7
 
       - name: Record source commit and IPA checksum
+        env:
+          IDEVICE_CACHE_KEY: ${{ steps.framework_fingerprints.outputs.idevice_key }}
+          TAILSCALE_CACHE_KEY: ${{ steps.framework_fingerprints.outputs.tailscale_key }}
+          IDEVICE_CACHE_HIT: ${{ steps.restore_idevice.outputs.cache-hit }}
+          TAILSCALE_CACHE_HIT: ${{ steps.restore_tailscale.outputs.cache-hit }}
         run: |
           test -s SideStore.ipa
           shasum -a 256 SideStore.ipa > SideStore.ipa.sha256
@@ -72,11 +167,15 @@ jobs:
             printf 'source_commit=%s\n' "$GITHUB_SHA"
             printf 'source_ref=%s\n' "$GITHUB_REF"
             printf 'ipa_sha256=%s\n' "$(awk '{print $1}' SideStore.ipa.sha256)"
+            printf 'idevice_cache_key=%s\n' "$IDEVICE_CACHE_KEY"
+            printf 'idevice_cache_hit=%s\n' "$IDEVICE_CACHE_HIT"
+            printf 'tailscale_cache_key=%s\n' "$TAILSCALE_CACHE_KEY"
+            printf 'tailscale_cache_hit=%s\n' "$TAILSCALE_CACHE_HIT"
           } > build-artifact-metadata.txt
           cat SideStore.ipa.sha256
           cat build-artifact-metadata.txt
 
-      - name: Upload IPA and build provenance
+      - name: Upload IPA, cache inputs, and build provenance
         uses: actions/upload-artifact@v4
         with:
           name: SideStore-Tailscale-${{ github.sha }}
@@ -85,5 +184,6 @@ jobs:
             SideStore.ipa.sha256
             build-artifact-metadata.txt
             SideStore.dSYMs.zip
+            build/experimental-framework-cache-inputs/*.json
           if-no-files-found: error
           retention-days: 30

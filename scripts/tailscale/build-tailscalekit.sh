@@ -1,18 +1,27 @@
-#!/bin/bash
-# ci/build-tailscalekit.sh
-# Build TailscaleKit.xcframework from libtailscale (iOS device + iOS Simulator + macOS arm64).
-# Usage: bash ci/build-tailscalekit.sh
-# Requires: Go 1.25.5 (libtailscale/go.mod), Xcode active (DEVELOPER_DIR set by caller)
-# Notes:
-#   - macOS slice floor is 14.0 (MACOS_MIN below). libtailscale's Makefile still
-#     defaults MACOS_TARGET=15.0; this script overrides it. The old note here
-#     said 15.0+ and outlived the lowering.
-#   - macOS slice is arm64 only (Apple Silicon); no Intel x86_64 support
-#   - TailscaleKit (macOS) target exists in libtailscale/swift/TailscaleKit.xcodeproj
+#!/usr/bin/env bash
+# Build from the pinned libtailscale checkout.
+# Usage: bash scripts/tailscale/build-tailscalekit.sh [--ios-device-only]
+# Omitting the option preserves the full iOS + Simulator + macOS build.
 set -euo pipefail
+
+BUILD_PROFILE="${1:-full}"
+case "$BUILD_PROFILE" in
+  full) ;;
+  --ios-device-only) BUILD_PROFILE="ios-device" ;;
+  *)
+    echo "Usage: $0 [--ios-device-only]" >&2
+    exit 2
+    ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+run_timed_stage() {
+  local name="$1"
+  shift
+  bash "$REPO_ROOT/scripts/ci/timed-stage.sh" "$name" "$@"
+}
 LIBTAILSCALE_DIR="$REPO_ROOT/Dependencies/libtailscale"
 SWIFT_DIR="$LIBTAILSCALE_DIR/swift"
 OUTPUT_DIR="$REPO_ROOT/build/tailscale"
@@ -20,7 +29,11 @@ mkdir -p "$OUTPUT_DIR"
 OUTPUT_XCFW="$OUTPUT_DIR/TailscaleKit.xcframework"
 PRIVACY_PLIST="$SCRIPT_DIR/PrivacyInfo.xcprivacy"
 
-echo "=== Building TailscaleKit xcframework (iOS + iOS Simulator + macOS arm64) ==="
+if [[ "$BUILD_PROFILE" == "ios-device" ]]; then
+  echo "=== Building TailscaleKit xcframework (iOS device arm64 only) ==="
+else
+  echo "=== Building TailscaleKit xcframework (iOS + iOS Simulator + macOS arm64) ==="
+fi
 echo "libtailscale: $LIBTAILSCALE_DIR"
 echo "Go version: $(go version)"
 echo "Xcode: $(xcodebuild -version | head -1)"
@@ -95,13 +108,13 @@ fi
 # source of truth. This edits the submodule working tree, which is why
 # vendor/libtailscale is expected to be dirty during a build.
 echo "--- go get tailscale.com@${TSNET_VERSION} ---"
-( cd "$LIBTAILSCALE_DIR" \
-    && go get "tailscale.com@${TSNET_VERSION}" \
-    && go mod tidy ) || {
+if ! run_timed_stage "Resolve Tailscale Go module graph" \
+  bash -c 'cd "$1" && go get "tailscale.com@$2" && go mod tidy' \
+  _ "$LIBTAILSCALE_DIR" "$TSNET_VERSION"; then
   echo "ERROR: could not move libtailscale onto tailscale.com@${TSNET_VERSION}"
   echo "The bindings may not compile against this version."
   exit 1
-}
+fi
 
 cd "$SWIFT_DIR"
 
@@ -262,26 +275,63 @@ fi
 IOS_MIN=15.0
 MACOS_MIN=14.0
 
+if [[ "$BUILD_PROFILE" == "ios-device" ]]; then
+  echo "=== Building TailscaleKit.xcframework (iOS device arm64 only) ==="
+  run_timed_stage "Tailscale Go iOS arm64 archive" \
+    bash -c 'cd "$1" && make c-archive-ios' _ "$LIBTAILSCALE_DIR"
+
+  IOS_FW="./build/Build/Products/Release-iphoneos/TailscaleKit.framework"
+  run_timed_stage "TailscaleKit iOS arm64 framework compile" \
+    xcodebuild build -scheme "TailscaleKit (iOS)" \
+      -derivedDataPath build -configuration Release \
+      -destination 'generic/platform=iOS' \
+      CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET="$IOS_MIN"
+
+  if [[ ! -d "$IOS_FW" ]]; then
+    echo "ERROR: expected iOS device framework not found: $IOS_FW" >&2
+    exit 1
+  fi
+  cp "$PRIVACY_PLIST" "$IOS_FW/PrivacyInfo.xcprivacy"
+
+  IOS_ONLY_XCFW="./build/Build/Products/Release-ios-device/TailscaleKit.xcframework"
+  rm -rf "$IOS_ONLY_XCFW"
+  mkdir -p "$(dirname "$IOS_ONLY_XCFW")"
+  run_timed_stage "TailscaleKit iOS arm64 XCFramework assembly" \
+    xcodebuild -create-xcframework \
+      -framework "$IOS_FW" \
+      -output "$IOS_ONLY_XCFW"
+
+  rm -rf "$OUTPUT_XCFW"
+  cp -R "$IOS_ONLY_XCFW" "$OUTPUT_XCFW"
+  [[ -d "$OUTPUT_XCFW/ios-arm64" ]] || {
+    echo "ERROR: expected ios-arm64 slice not found in $OUTPUT_XCFW" >&2
+    exit 1
+  }
+  echo "=== TailscaleKit iOS device XCFramework built successfully ==="
+  ls "$OUTPUT_XCFW/"
+  exit 0
+fi
+
 # Deliberately not piped to a prettifier: piping reports the PRETTIFIER's exit
 # code, so a failed build reads as success. This repo has paid for that once.
 echo "--- Building iOS slice (device arm64, min $IOS_MIN, ~2-3 min) ---"
-( cd .. && make c-archive-ios )
+run_timed_stage "Tailscale Go iOS arm64 archive" bash -c 'cd "$1" && make c-archive-ios' _ "$LIBTAILSCALE_DIR"
 mkdir -p build
-xcodebuild build -scheme "TailscaleKit (iOS)" \
+run_timed_stage "TailscaleKit iOS arm64 framework compile" xcodebuild build -scheme "TailscaleKit (iOS)" \
   -derivedDataPath build -configuration Release \
   -destination 'generic/platform=iOS' \
   CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET="$IOS_MIN"
 
 echo "--- Building iOS Simulator slice (arm64+x86_64, min $IOS_MIN, ~2-3 min) ---"
-( cd .. && make c-archive-ios-sim )
-xcodebuild build -scheme "TailscaleKit (Simulator)" \
+run_timed_stage "Tailscale Go iOS simulator archives" bash -c 'cd "$1" && make c-archive-ios-sim' _ "$LIBTAILSCALE_DIR"
+run_timed_stage "TailscaleKit iOS simulator framework compile" xcodebuild build -scheme "TailscaleKit (Simulator)" \
   -derivedDataPath build -configuration Release \
   -destination 'generic/platform=iOS Simulator' \
   CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET="$IOS_MIN"
 
 echo "--- Building macOS slice (arm64, min $MACOS_MIN, ~2-3 min) ---"
-( cd .. && make MACOS_TARGET="$MACOS_MIN" c-archive )
-xcodebuild build -scheme "TailscaleKit (macOS)" \
+run_timed_stage "Tailscale Go macOS archive" bash -c 'cd "$1" && make MACOS_TARGET="$2" c-archive' _ "$LIBTAILSCALE_DIR" "$MACOS_MIN"
+run_timed_stage "TailscaleKit macOS framework compile" xcodebuild build -scheme "TailscaleKit (macOS)" \
   -derivedDataPath build -configuration Release \
   -destination 'platform=macOS,arch=arm64' \
   CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN"
@@ -324,7 +374,7 @@ rm -f "$MACOS_FW/Info.plist"
 # Create 3-slice xcframework (xcodebuild auto-generates Info.plist with all platform metadata)
 echo "--- Creating xcframework with iOS + Simulator + macOS ---"
 mkdir -p "./build/Build/Products/Release-all"
-xcodebuild -create-xcframework \
+run_timed_stage "TailscaleKit full XCFramework assembly" xcodebuild -create-xcframework \
   -framework "$IOS_FW" \
   -framework "$SIM_FW" \
   -framework "$MACOS_FW" \
