@@ -70,6 +70,21 @@ class FrameworkCacheTests(unittest.TestCase):
 
         output.assert_called_once_with("valid", "false")
 
+    def test_idevice_cache_key_changes_with_minimuxer_revision(self) -> None:
+        self.assertIn("minimuxer", cache.COMPONENTS["idevice"]["source_repositories"])
+        manifest: dict[str, Any] = {
+            "schema": cache.CACHE_SCHEMA,
+            "component": "idevice",
+            "source_revisions": {"minimuxer": "old-revision", "idevice": "same-revision"},
+        }
+        updated_manifest = copy.deepcopy(manifest)
+        updated_manifest["source_revisions"]["minimuxer"] = "patched-revision"
+
+        self.assertNotEqual(
+            cache.cache_key("idevice", manifest),
+            cache.cache_key("idevice", updated_manifest),
+        )
+
     def test_stale_manifest_is_rejected_before_install(self) -> None:
         cache_dir = cache.cache_directory("idevice")
         cache_dir.mkdir(parents=True)

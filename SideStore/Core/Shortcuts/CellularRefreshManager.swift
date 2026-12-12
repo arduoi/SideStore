@@ -35,7 +35,7 @@ public final class CellularRefreshManager: @unchecked Sendable {
     }
 
     public var isCellularMode: Bool {
-        guard isSupported && isEnabled else { return false }
+        guard isSupported && isEnabled && !ConnectionConfig.shared.useTailscaleTransport else { return false }
         return !minimuxer.network.isWifiSatisfied
     }
 
@@ -174,7 +174,9 @@ public final class CellularRefreshManager: @unchecked Sendable {
     // public apis
     @discardableResult
     public func turnOffDataIfNeeded(addOnDelay: TimeInterval = 0) async -> Bool {
-        guard isSupported && isEnabled else { return false }
+        // Embedded Tailscale uses the active cellular route directly; the legacy
+        // Shortcuts workaround must not toggle mobile data for this transport.
+        guard isSupported && isEnabled && !ConnectionConfig.shared.useTailscaleTransport else { return false }
         guard !didTurnOffData else { return false }
 
         // If Wi-Fi is active, skip running cellular toggle shortcuts
