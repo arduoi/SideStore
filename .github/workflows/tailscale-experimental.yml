@@ -82,12 +82,6 @@ jobs:
         with:
           xcode-version: '27.2'
 
-      - name: Test atomic gateway snapshots on macOS
-        run: |
-          swift test \
-            --package-path Dependencies/minimuxer/DeviceGateway \
-            --filter GatewayConnectionConfigurationTests
-
       - name: Set up Go from pinned libtailscale module
         uses: actions/setup-go@v5
         with:
@@ -178,6 +172,12 @@ jobs:
         with:
           path: build/experimental-framework-cache/idevice
           key: ${{ steps.framework_fingerprints.outputs.idevice_key }}
+
+      - name: Test atomic gateway snapshots on macOS
+        run: |
+          swift test \
+            --package-path Dependencies/minimuxer/DeviceGateway \
+            --filter GatewayConnectionConfigurationTests
 
       - name: Build TailscaleKit iOS ARM64 framework
         if: steps.verify_tailscale.outputs.valid != 'true'
