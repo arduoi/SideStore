@@ -137,7 +137,7 @@ struct HealthCheckView: View {
             Section(header: Text("JIT Requirements")) {
                 DependencyRow(
                     title: "Developer Disk Image (DDI)",
-                    subtitle: viewModel.isDDIMounted ? "Mounted" : "Not Mounted (JIT unavailable)",
+                    subtitle: viewModel.isDDIMounted.map { $0 ? "Mounted" : "Not Mounted (JIT unavailable)" } ?? "Not tested",
                     isSatisfied: viewModel.ddiSatisfied,
                     isOptional: true
                 )

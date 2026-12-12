@@ -28,6 +28,13 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
+      - name: Verify the pinned Minimuxer checkout
+        run: |
+          expected="$(git rev-parse HEAD:Dependencies/minimuxer)"
+          actual="$(git -C Dependencies/minimuxer rev-parse HEAD)"
+          test "$actual" = "$expected"
+          printf 'Pinned Minimuxer: %s\n' "$actual"
+
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1.6.0
         with:
@@ -103,14 +110,6 @@ jobs:
             "Verify TailscaleKit framework cache" \
             python3 scripts/ci/framework_cache.py verify tailscale --cache-hit "$FRAMEWORK_CACHE_HIT"
 
-      - name: Require existing framework caches for cellular branch
-        if: (github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'feature/tailscale-cellular' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tailscale-cellular')
-        env:
-          IDEVICE_CACHE_VALID: ${{ steps.verify_idevice.outputs.valid }}
-          TAILSCALE_CACHE_VALID: ${{ steps.verify_tailscale.outputs.valid }}
-        run: |
-          test "$IDEVICE_CACHE_VALID" = 'true'
-          test "$TAILSCALE_CACHE_VALID" = 'true'
 
       - name: Build iDevice iOS ARM64 framework
         if: steps.verify_idevice.outputs.valid != 'true'
@@ -131,6 +130,14 @@ jobs:
         with:
           path: build/experimental-framework-cache/idevice
           key: ${{ steps.framework_fingerprints.outputs.idevice_key }}
+
+      - name: Run focused IdeviceGateway lifetime regression test
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "IdeviceGateway handle lifetime regression test" \
+            swift test \
+              --package-path Dependencies/minimuxer/DeviceGateway \
+              --filter GatewayFFIDispatcherTests/testEndpointInvalidationWaitsForInFlightRSDRequest
 
       - name: Build TailscaleKit iOS ARM64 framework
         if: steps.verify_tailscale.outputs.valid != 'true'
@@ -158,6 +165,26 @@ jobs:
             "Build unsigned iLoader-compatible IPA" \
             python3 scripts/ci/workflow.py build
 
+      - name: Verify the IPA has its matching SideStore dSYM
+        run: |
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "$work_dir"' EXIT
+          unzip -q SideStore.ipa -d "$work_dir/ipa"
+          unzip -q SideStore.dSYMs.zip -d "$work_dir/dsyms"
+          app_path="$(find "$work_dir/ipa/Payload" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$app_path"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_path/Info.plist")"
+          app_binary="$app_path/$executable"
+          dsym_name="$(basename "$app_path").dSYM"
+          dsym_binary="$(find "$work_dir/dsyms" -type f -path "*/$dsym_name/Contents/Resources/DWARF/$executable" -print -quit)"
+          test -s "$app_binary"
+          test -n "$dsym_binary"
+          app_uuids="$(xcrun dwarfdump --uuid "$app_binary" | awk '/^UUID: / {print $2, $3}' | sort)"
+          dsym_uuids="$(xcrun dwarfdump --uuid "$dsym_binary" | awk '/^UUID: / {print $2, $3}' | sort)"
+          test -n "$app_uuids"
+          test "$app_uuids" = "$dsym_uuids"
+          printf 'Verified matching SideStore UUID(s):\n%s\n' "$app_uuids"
+
       - name: Preserve build logs for diagnosis
         if: always()
         uses: actions/upload-artifact@v4
@@ -183,6 +210,7 @@ jobs:
           {
             printf 'source_commit=%s\n' "$GITHUB_SHA"
             printf 'source_ref=%s\n' "$GITHUB_REF"
+            printf 'minimuxer_commit=%s\n' "$(git -C Dependencies/minimuxer rev-parse HEAD)"
             printf 'ipa_sha256=%s\n' "$(awk '{print $1}' SideStore.ipa.sha256)"
             printf 'idevice_cache_key=%s\n' "$IDEVICE_CACHE_KEY"
             printf 'idevice_cache_hit=%s\n' "$IDEVICE_CACHE_HIT"

@@ -55,7 +55,7 @@ final class HealthCheckViewModel: ObservableObject {
     @Published var activeProtocol = ""
     @Published var isPingSuccessful = false
     
-    @Published var isDDIMounted = false
+    @Published var isDDIMounted: Bool? = nil
     @Published var isPairingFileVerified = false
     @Published var isRPPairing = false
     @Published var isPairingFileLoaded = false
@@ -94,7 +94,7 @@ final class HealthCheckViewModel: ObservableObject {
         let protocolStr: String
         let pingSuccess: Bool
         let tcpReachability: Bool?
-        let ddi: Bool
+        let ddi: Bool?
         let pairingVerified: Bool?
         let tunnelEstablished: Bool?
         let isRpPairing: Bool
@@ -158,12 +158,14 @@ final class HealthCheckViewModel: ObservableObject {
         if isEmbeddedTailscaleTransport {
             readyResult = await isMinimuxerReady()
         } else {
-            readyResult = await minimuxer.core.isReady(withDDIMountCheck: true)
+            readyResult = await minimuxer.core.isReady(withDDIMountCheck: false)
         }
         let tunnelEstablished: Bool? = isEmbeddedTailscaleTransport && !socks5ProxyConfigured
             ? nil
             : readyResult.isSuccess
-        let ddi = (try? await minimuxer.core.isDDIMounted()) ?? false
+        let ddi: Bool? = readyResult.isSuccess
+            ? ((try? await minimuxer.core.isDDIMounted()) ?? false)
+            : nil
         let scanned = minimuxer.network.activeInterfaces
         
         return HealthCheckMetrics(
