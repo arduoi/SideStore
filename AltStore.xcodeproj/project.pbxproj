@@ -17,6 +17,7 @@
 		A8E8DEA63059BC8800F69B47 /* CodeSignKit in Frameworks */ = {isa = PBXBuildFile; productRef = A8E8DEA53059BC8800F69B47 /* CodeSignKit */; };
 		A8E8DEA93059BC9800F69B47 /* CodeSignKit in Frameworks */ = {isa = PBXBuildFile; productRef = A8E8DEA83059BC9800F69B47 /* CodeSignKit */; };
 		A8F5E9AF30422E3600DBD7E1 /* SideSign in Frameworks */ = {isa = PBXBuildFile; productRef = A8F5E9AE30422E3600DBD7E1 /* SideSign */; };
+		D7A7A2E3C9C044A1B875A103 /* EmbeddedTailscaleSupport in Frameworks */ = {isa = PBXBuildFile; productRef = D7A7A2E3C9C044A1B875A102 /* EmbeddedTailscaleSupport */; };
 		E8F010F73000000100000001 /* TailscaleKit in Frameworks */ = {isa = PBXBuildFile; fileRef = E8F010F73000000100000003 /* TailscaleKit.xcframework */; settings = {ATTRIBUTES = (Weak, ); }; };
 		E8F010F73000000100000002 /* TailscaleKit.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = E8F010F73000000100000003 /* TailscaleKit.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		BF989177250AABF4002ACF50 /* AltWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = BF989167250AABF3002ACF50 /* AltWidgetExtension.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -260,6 +261,7 @@
 				A8C37035302DA84D0010213A /* Starscream in Frameworks */,
 				A8C37039302DA8D90010213A /* SemanticVersion in Frameworks */,
 				A87939D3303A89CA004D9227 /* Minimuxer in Frameworks */,
+				D7A7A2E3C9C044A1B875A103 /* EmbeddedTailscaleSupport in Frameworks */,
 				E8F010F73000000100000001 /* TailscaleKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -381,6 +383,7 @@
 				A8C37034302DA84D0010213A /* Starscream */,
 				A8C37038302DA8D90010213A /* SemanticVersion */,
 				A87939D2303A89CA004D9227 /* Minimuxer */,
+				D7A7A2E3C9C044A1B875A102 /* EmbeddedTailscaleSupport */,
 				A8F5E9AE30422E3600DBD7E1 /* SideSign */,
 			);
 			productName = AltStore;
@@ -436,6 +439,7 @@
 				A8C37033302DA84D0010213A /* XCRemoteSwiftPackageReference "Starscream" */,
 				A8C37037302DA8D90010213A /* XCRemoteSwiftPackageReference "SemanticVersion" */,
 				A87939D1303A89C9004D9227 /* XCLocalSwiftPackageReference "Dependencies/minimuxer" */,
+				D7A7A2E3C9C044A1B875A101 /* XCLocalSwiftPackageReference "Dependencies/TailscaleLifecycleSupport" */,
 				A8E8DEA43059BC8800F69B47 /* XCRemoteSwiftPackageReference "CodeSignKit" */,
 			);
 			productRefGroup = BFD2476B2284B9A500981D42 /* Products */;
@@ -960,6 +964,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Dependencies/minimuxer;
 		};
+		D7A7A2E3C9C044A1B875A101 /* XCLocalSwiftPackageReference "Dependencies/TailscaleLifecycleSupport" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Dependencies/TailscaleLifecycleSupport;
+		};
 		A8C37021302DA7A70010213A /* XCLocalSwiftPackageReference "Dependencies/SideSign" */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Dependencies/SideSign;
@@ -1021,6 +1029,11 @@
 		A87939D2303A89CA004D9227 /* Minimuxer */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = Minimuxer;
+		};
+		D7A7A2E3C9C044A1B875A102 /* EmbeddedTailscaleSupport */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = D7A7A2E3C9C044A1B875A101 /* XCLocalSwiftPackageReference "Dependencies/TailscaleLifecycleSupport" */;
+			productName = EmbeddedTailscaleSupport;
 		};
 		A8C37028302DA7F30010213A /* MarkdownKit */ = {
 			isa = XCSwiftPackageProductDependency;

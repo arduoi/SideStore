@@ -1,5 +1,6 @@
 #if os(iOS)
 import Combine
+import EmbeddedTailscaleSupport
 import Foundation
 import Minimuxer
 import SwiftUI
@@ -46,23 +47,68 @@ final class TailscaleNodeManager: ObservableObject {
 
     private var node: TailscaleNode?
     private var upTask: Task<String, Error>?
+    private let startupFlight = AsyncSingleFlight<String>()
+    private var lifecycleGeneration: UInt64 = 0
+    private var stoppingTask: Task<Void, Never>?
+    private var stoppingTaskID: UUID?
     private var logPipe: Pipe?
+    private var logReaderTask: Task<Void, Never>?
     private var cachedLoopback: TailscaleNode.LoopbackConfig?
-    private var didPresentAuthURL = false
+    private var authURLPresentationGate = AuthURLPresentationGate()
 
     private init() {}
 
     /// Starts the persistent app-scoped node, opening Tailscale's interactive
     /// browser flow only when the node reports that authorisation is required.
     func authenticate() async throws {
-        if case .connected = state { return }
-        if let upTask {
-            let ip = try await upTask.value
-            try completeConnection(ip: ip)
-            return
+        if let stoppingTask {
+            await stoppingTask.value
         }
+        if case .connected = state { return }
 
+        _ = try await startupFlight.run { [weak self] in
+            guard let self else { throw TailscaleNodeError.nodeReleased }
+            return try await self.performStartup()
+        }
+    }
+
+    func startIfConfigured() async throws {
+        guard ConnectionConfig.shared.useTailscaleTransport else { return }
+        let proxy = try await prepareForTransportSelection()
+        activateTransport(using: proxy)
+    }
+
+    /// Starts and validates the node without changing persisted connection
+    /// settings. Settings UI uses this before committing a mode change.
+    func prepareForTransportSelection() async throws -> Socks5ProxyConfiguration {
+        try validateTransportSelection()
+        try await authenticate()
+        guard let cachedLoopback else { throw TailscaleNodeError.noAddress }
+        return try Self.makeProxyConfiguration(from: cachedLoopback)
+    }
+
+    func activateTransport(using proxy: Socks5ProxyConfiguration) {
+        ConnectionConfig.shared.tailscaleProxyConfiguration = proxy
+        minimuxer.setSocks5Proxy(proxy)
+    }
+
+    private func validateTransportSelection() throws {
+        let selectedBackend = GatewayBackend(rawValue: UserDefaults.standard.minimuxerGatewayBackend) ?? .idevice
+        guard selectedBackend == .idevice else {
+            throw TailscaleNodeError.unsupportedGatewayBackend
+        }
+        let activePairingProtocol = PairingFileManager.shared.preferredProtocol
+            ?? PairingFileManager.shared.persistedActiveProtocol
+        guard activePairingProtocol == .rppairing else {
+            throw TailscaleNodeError.unsupportedPairingProtocol
+        }
+    }
+
+    private func performStartup() async throws -> String {
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
         state = .starting
+
         do {
             var directory = Self.stateDirectory()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -89,7 +135,10 @@ final class TailscaleNodeManager: ObservableObject {
 
             // Cache this before up(): older libtailscale builds held the actor during
             // interactive login, making later loopback() calls wait behind the login.
-            cachedLoopback = try await newNode.loopback()
+            let loopback = try await newNode.loopback()
+            try requireCurrentStartup(generation)
+            cachedLoopback = loopback
+
             let task = Task { [weak newNode] () throws -> String in
                 guard let node = newNode else { throw TailscaleNodeError.nodeReleased }
                 try await node.up()
@@ -97,71 +146,101 @@ final class TailscaleNodeManager: ObservableObject {
                 return ip
             }
             upTask = task
-
-            let reader = Task { @MainActor [weak self] in
-                do {
-                    for try await line in pipe.fileHandleForReading.bytes.lines {
-                        guard let self else { return }
-                        if let url = Self.authURL(from: line), !self.didPresentAuthURL {
-                            self.didPresentAuthURL = true
-                            self.state = .authenticating
-                            let outcome = await TailscaleWebAuth.present(url: url, dismissWhen: task)
-                            if outcome != .completed {
-                                await self.cancelInteractiveLogin()
-                                return
-                            }
-                        }
-                        if Self.reportsRunning(line) { return }
-                    }
-                } catch {
-                    debugLog("[TailscaleNodeManager] Log stream ended: \(error.localizedDescription)")
-                }
-            }
+            startLogReader(pipe: pipe, upTask: task, generation: generation)
 
             let ip = try await task.value
-            reader.cancel()
-            try completeConnection(ip: ip)
+            try requireCurrentStartup(generation)
+            try installProxyIfSelected()
+            state = .connected(ip: ip)
+            debugLog("[TailscaleNodeManager] Embedded node connected: \(ip)")
+            return ip
         } catch {
-            if case .idle = state { return }
-            upTask?.cancel()
-            upTask = nil
-            try? await node?.close()
-            node = nil
-            logPipe = nil
-            cachedLoopback = nil
-            ConnectionConfig.shared.tailscaleProxyConfiguration = nil
-            minimuxer.setSocks5Proxy(nil)
+            guard generation == lifecycleGeneration else { throw error }
+            await teardownNode()
+            guard generation == lifecycleGeneration else { throw error }
             state = .failed(error.localizedDescription)
             throw error
         }
     }
 
-    func startIfConfigured() async throws {
-        guard ConnectionConfig.shared.useTailscaleTransport else { return }
-        let selectedBackend = GatewayBackend(rawValue: UserDefaults.standard.minimuxerGatewayBackend) ?? .idevice
-        guard selectedBackend == .idevice else {
-            throw TailscaleNodeError.unsupportedGatewayBackend
+    private func requireCurrentStartup(_ generation: UInt64) throws {
+        guard generation == lifecycleGeneration, !Task.isCancelled else {
+            throw CancellationError()
         }
-        let activePairingProtocol = PairingFileManager.shared.preferredProtocol
-            ?? PairingFileManager.shared.persistedActiveProtocol
-        guard activePairingProtocol == .rppairing else {
-            throw TailscaleNodeError.unsupportedPairingProtocol
+    }
+
+    private func startLogReader(
+        pipe: Pipe,
+        upTask: Task<String, Error>,
+        generation: UInt64
+    ) {
+        logReaderTask = Task { @MainActor [weak self] in
+            do {
+                try await AsyncSequenceDrainer.drain(pipe.fileHandleForReading.bytes.lines) { [weak self] line in
+                    guard let self, self.lifecycleGeneration == generation else { return }
+                    guard let url = Self.authURL(from: line), self.authURLPresentationGate.allowPresentation() else { return }
+                    self.state = .authenticating
+                    let outcome = await TailscaleWebAuth.present(url: url, dismissWhen: upTask)
+                    guard self.lifecycleGeneration == generation else { return }
+                    if outcome != .completed {
+                        await self.cancelInteractiveLogin(generation: generation)
+                    }
+                }
+            } catch {
+                guard let self, self.lifecycleGeneration == generation else { return }
+                debugLog("[TailscaleNodeManager] Log stream ended: \(error.localizedDescription)")
+            }
         }
-        try await authenticate()
-        try installProxyIfSelected()
     }
 
     func stop() async {
-        upTask?.cancel()
-        upTask = nil
-        try? await node?.close()
-        node = nil
-        logPipe = nil
-        cachedLoopback = nil
-        didPresentAuthURL = false
+        if let stoppingTask {
+            await stoppingTask.value
+            return
+        }
+
+        lifecycleGeneration &+= 1
+        startupFlight.cancel()
         ConnectionConfig.shared.tailscaleProxyConfiguration = nil
         minimuxer.setSocks5Proxy(nil)
-        state = .idle
+        let stopID = UUID()
+        stoppingTaskID = stopID
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.teardownNode()
+            await self.startupFlight.cancelAndWait()
+            self.state = .idle
+        }
+        stoppingTask = task
+        await task.value
+        if stoppingTaskID == stopID {
+            stoppingTask = nil
+            stoppingTaskID = nil
+        }
+    }
+
+    private func teardownNode() async {
+        ConnectionConfig.shared.tailscaleProxyConfiguration = nil
+        minimuxer.setSocks5Proxy(nil)
+        let nodeToClose = node
+        let taskToCancel = upTask
+        let readerToCancel = logReaderTask
+        let pipeToClose = logPipe
+
+        node = nil
+        upTask = nil
+        logReaderTask = nil
+        logPipe = nil
+        cachedLoopback = nil
+        authURLPresentationGate.reset()
+
+        taskToCancel?.cancel()
+        try? await nodeToClose?.close()
+        readerToCancel?.cancel()
+        if let pipeToClose {
+            try? pipeToClose.fileHandleForWriting.close()
+            try? pipeToClose.fileHandleForReading.close()
+        }
     }
 
     /// Explicit sign-out removes the persistent node identity as well as closing it.
@@ -175,32 +254,16 @@ final class TailscaleNodeManager: ObservableObject {
             .appendingPathComponent("SideStore/tsnet-state", isDirectory: true)
     }
 
-    private func completeConnection(ip: String) throws {
-        guard node != nil else { throw TailscaleNodeError.nodeReleased }
-        try installProxyIfSelected()
-        state = .connected(ip: ip)
-        debugLog("[TailscaleNodeManager] Embedded node connected: \(ip)")
-    }
-
     private func installProxyIfSelected() throws {
         guard ConnectionConfig.shared.useTailscaleTransport else { return }
         guard let cachedLoopback else { throw TailscaleNodeError.noAddress }
         let proxy = try Self.makeProxyConfiguration(from: cachedLoopback)
-        ConnectionConfig.shared.tailscaleProxyConfiguration = proxy
-        minimuxer.setSocks5Proxy(proxy)
+        activateTransport(using: proxy)
     }
 
-    private func cancelInteractiveLogin() async {
-        state = .idle
-        upTask?.cancel()
-        try? await node?.close()
-        upTask = nil
-        node = nil
-        logPipe = nil
-        cachedLoopback = nil
-        didPresentAuthURL = false
-        ConnectionConfig.shared.tailscaleProxyConfiguration = nil
-        minimuxer.setSocks5Proxy(nil)
+    private func cancelInteractiveLogin(generation: UInt64) async {
+        guard lifecycleGeneration == generation else { return }
+        await stop()
     }
 
     private static func makeProxyConfiguration(
@@ -232,10 +295,6 @@ final class TailscaleNodeManager: ObservableObject {
             return nil
         }
         return url
-    }
-
-    private static func reportsRunning(_ line: String) -> Bool {
-        line.contains("Switching ipn state") && line.contains("-> Running")
     }
 }
 

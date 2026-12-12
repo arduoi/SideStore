@@ -20,7 +20,7 @@ jobs:
   focused-regression-test:
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.ref == 'feature/tailscale-cellular' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - name: Checkout pinned source and submodules
         uses: actions/checkout@v4
@@ -36,6 +36,20 @@ jobs:
         run: |
           swift test \
             --package-path Dependencies/minimuxer/GatewayFFIDispatcher
+
+      - name: Test Tailscale lifecycle and settings helpers on Linux
+        run: swift test --package-path Dependencies/TailscaleLifecycleSupport
+
+      - name: Set up Rust for tunnel timeout tests
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test bounded Rust tunnel setup
+        run: |
+          cargo test --locked \
+            --manifest-path Dependencies/minimuxer/DeviceGateway/idevice-source/Cargo.toml \
+            -p idevice-ffi --lib --no-default-features \
+            --features ring,full \
+            transport_tests::stalled_
 
   build:
     needs: focused-regression-test
@@ -56,10 +70,23 @@ jobs:
           test "$actual" = "$expected"
           printf 'Pinned Minimuxer: %s\n' "$actual"
 
+      - name: Verify the pinned idevice checkout
+        run: |
+          expected="$(git -C Dependencies/minimuxer rev-parse HEAD:DeviceGateway/idevice-source)"
+          actual="$(git -C Dependencies/minimuxer/DeviceGateway/idevice-source rev-parse HEAD)"
+          test "$actual" = "$expected"
+          printf 'Pinned idevice: %s\n' "$actual"
+
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1.6.0
         with:
           xcode-version: '27.2'
+
+      - name: Test atomic gateway snapshots on macOS
+        run: |
+          swift test \
+            --package-path Dependencies/minimuxer/DeviceGateway \
+            --filter GatewayConnectionConfigurationTests
 
       - name: Set up Go from pinned libtailscale module
         uses: actions/setup-go@v5
@@ -224,6 +251,7 @@ jobs:
             printf 'source_commit=%s\n' "$GITHUB_SHA"
             printf 'source_ref=%s\n' "$GITHUB_REF"
             printf 'minimuxer_commit=%s\n' "$(git -C Dependencies/minimuxer rev-parse HEAD)"
+            printf 'idevice_commit=%s\n' "$(git -C Dependencies/minimuxer/DeviceGateway/idevice-source rev-parse HEAD)"
             printf 'ipa_sha256=%s\n' "$(awk '{print $1}' SideStore.ipa.sha256)"
             printf 'idevice_cache_key=%s\n' "$IDEVICE_CACHE_KEY"
             printf 'idevice_cache_hit=%s\n' "$IDEVICE_CACHE_HIT"
