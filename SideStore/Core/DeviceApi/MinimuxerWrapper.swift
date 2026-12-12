@@ -177,6 +177,7 @@ func bindConnectionConfig() async {
         getOverrideTunnelPeerIp: { config.overrideTunnelPeerIp },
         setOverrideTunnelPeerReachable: { value in Task { @MainActor in config.overrideTunnelPeerReachable = value } },
         getConnectionMode: { config.useLocalVPN && !config.useTailscaleTransport ? .localVPN : .remoteServer },
+        isEmbeddedTailscaleTransport: { config.useTailscaleTransport },
         resolveServicePort: { failed in
             guard UserDefaults.standard.isAutoRetryRemotePairingPortEnabled else {
                 return failed

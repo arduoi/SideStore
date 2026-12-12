@@ -35,8 +35,7 @@ jobs:
       - name: Test production FFI dispatcher on Linux
         run: |
           swift test \
-            --package-path Dependencies/minimuxer/GatewayFFIDispatcher \
-            --filter GatewayFFIDispatcherTests/testEndpointInvalidationWaitsForInFlightRSDRequest
+            --package-path Dependencies/minimuxer/GatewayFFIDispatcher
 
   build:
     needs: focused-regression-test
