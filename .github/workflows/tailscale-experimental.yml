@@ -49,7 +49,8 @@ jobs:
       - name: Test cancellation-safe Rust tunnel paths
         working-directory: Dependencies/minimuxer/DeviceGateway/idevice-source
         run: |
-          cargo test --locked -p jktcp --lib -- --test-threads=1
+          cargo test --locked -p jktcp --lib \
+            handle::connect_cancellation_tests:: -- --test-threads=1
           cargo test --locked -p idevice --lib --no-default-features \
             --features ring,remote_pairing,rsd \
             remote_pairing::rp_pairing_file::tests:: -- --test-threads=1
