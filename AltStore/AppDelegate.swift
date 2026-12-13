@@ -216,11 +216,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func applicationDidEnterBackground(_ application: UIApplication)
     {
         BackgroundServiceManager.ensureBackgroundServicesStarted()
-        #if os(iOS)
-        if #available(iOS 17.0, *) {
-            Task { @MainActor in TailscaleNodeManager.shared.applicationDidEnterBackground() }
-        }
-        #endif
         // Make sure to update SceneDelegate.sceneDidEnterBackground() as well.
         guard let oneMonthAgo = Calendar.current.date(byAdding: .month, value: -1, to: Date()) else { return }
         
@@ -241,11 +236,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func applicationWillEnterForeground(_ application: UIApplication)
     {
         BackgroundServiceManager.ensureBackgroundServicesStarted()
-        #if os(iOS)
-        if #available(iOS 17.0, *) {
-            Task { @MainActor in TailscaleNodeManager.shared.applicationWillEnterForeground() }
-        }
-        #endif
         Task.detached {
             await AppManager.shared.reconcileInstalledApps()
         }

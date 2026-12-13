@@ -98,11 +98,20 @@ public enum BackgroundTransportSuspensionPolicy {
     }
 }
 
-/// Decides foreground recovery from live Tailscale and device readiness, never
-/// from the manager's cached `.connected` presentation state.
+/// A foreground probe must exercise the local authenticated SOCKS5/LocalAPI
+/// route independently of the remote device's pairing port.
+public enum EmbeddedTransportProbeResult: Equatable, Sendable {
+    case healthy
+    case definitivelyClosed
+    case transientFailure
+    case backendNotReady
+}
+
+/// Only a definitive local transport failure justifies destroying and
+/// recreating the embedded node. Device-port failures and timeouts are not.
 public enum ForegroundTransportRecoveryPolicy {
-    public static func shouldRestart(nodeBackendRunningAndOnline: Bool, deviceReady: Bool) -> Bool {
-        !nodeBackendRunningAndOnline || !deviceReady
+    public static func shouldRestartEmbeddedNode(for probe: EmbeddedTransportProbeResult) -> Bool {
+        probe == .definitivelyClosed
     }
 }
 

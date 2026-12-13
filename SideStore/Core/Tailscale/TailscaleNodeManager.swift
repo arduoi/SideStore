@@ -1,5 +1,6 @@
 #if os(iOS)
 import Combine
+import Darwin
 import EmbeddedTailscaleSupport
 import Foundation
 import Minimuxer
@@ -96,6 +97,11 @@ final class TailscaleNodeManager: ObservableObject {
     }
 
     func applicationWillEnterForeground() {
+        // Do not rely on the background timer having executed; iOS may have
+        // suspended this process before it got a chance to fire.
+        if ConnectionConfig.shared.useTailscaleTransport {
+            requiresForegroundTransportValidation = true
+        }
         let taskToFinish = backgroundSuspensionTask
         backgroundLifecycleGeneration &+= 1
         backgroundSuspensionTask?.cancel()
@@ -175,6 +181,31 @@ final class TailscaleNodeManager: ObservableObject {
         }
     }
 
+    private enum EmbeddedTransportProbe {
+        case healthy
+        case definitivelyClosed(String)
+        case transientFailure(String)
+        case backendNotReady(String)
+
+        var policyResult: EmbeddedTransportProbeResult {
+            switch self {
+            case .healthy: .healthy
+            case .definitivelyClosed: .definitivelyClosed
+            case .transientFailure: .transientFailure
+            case .backendNotReady: .backendNotReady
+            }
+        }
+
+        var detail: String? {
+            switch self {
+            case .healthy: nil
+            case .definitivelyClosed(let detail), .transientFailure(let detail), .backendNotReady(let detail): detail
+            }
+        }
+    }
+
+    private static let localTransportProbeTimeout: TimeInterval = 5
+
     private func recoverForegroundTransport() async throws {
         if suspendedForBackground {
             try await resumeAfterBackgroundSuspension()
@@ -182,67 +213,118 @@ final class TailscaleNodeManager: ObservableObject {
             try await startIfConfigured()
         }
 
-        let nodeHealthy = await nodeBackendRunningAndOnline()
-        let readiness = await minimuxer.core.isReady(withNetworkCheck: false, withDDIMountCheck: false)
-        let deviceReady: Bool
-        if case .success(true) = readiness {
-            deviceReady = true
-        } else {
-            deviceReady = false
+        let probe = await probeEmbeddedTransport()
+        guard ForegroundTransportRecoveryPolicy.shouldRestartEmbeddedNode(for: probe.policyResult) else {
+            switch probe {
+            case .healthy:
+                requiresForegroundTransportValidation = false
+                debugLog("[TailscaleNodeManager] foreground transport validation passed: authenticated SOCKS5 LocalAPI probe succeeded and Tailscale is online")
+                return
+            case .transientFailure(let reason):
+                throw TailscaleNodeError.foregroundRecoveryFailed(
+                    "the local SOCKS5 probe timed out or failed transiently; the retained node was left intact (\(reason))"
+                )
+            case .backendNotReady(let reason):
+                throw TailscaleNodeError.foregroundRecoveryFailed(
+                    "the local SOCKS5/LocalAPI responded, but Tailscale is not online (\(reason))"
+                )
+            case .definitivelyClosed:
+                break
+            }
         }
 
-        guard ForegroundTransportRecoveryPolicy.shouldRestart(
-            nodeBackendRunningAndOnline: nodeHealthy,
-            deviceReady: deviceReady
-        ) else {
-            requiresForegroundTransportValidation = false
-            debugLog("[TailscaleNodeManager] foreground validation passed: embedded node online and Minimuxer ready")
-            return
-        }
-
-        debugLog("[TailscaleNodeManager] foreground validation failed (cachedState=\(state.description), nodeOnline=\(nodeHealthy), deviceReady=\(deviceReady), readiness=\(String(describing: readiness))); restarting stale embedded transport")
+        let closedReason = probe.detail ?? "the local SOCKS5 listener is closed"
+        debugLog("[TailscaleNodeManager] foreground SOCKS5 probe found a definitively closed local transport (\(closedReason)); restarting the embedded node and dependent Minimuxer state")
         try await restartEmbeddedTransportForForeground()
 
-        let restartedNodeHealthy = await nodeBackendRunningAndOnline()
-        let restartedReadiness = await minimuxer.core.isReady(withNetworkCheck: false, withDDIMountCheck: false)
-        let restartedDeviceReady: Bool
-        if case .success(true) = restartedReadiness {
-            restartedDeviceReady = true
-        } else {
-            restartedDeviceReady = false
-        }
-        guard !ForegroundTransportRecoveryPolicy.shouldRestart(
-            nodeBackendRunningAndOnline: restartedNodeHealthy,
-            deviceReady: restartedDeviceReady
-        ) else {
+        let restartedProbe = await probeEmbeddedTransport()
+        guard case .healthy = restartedProbe else {
             throw TailscaleNodeError.foregroundRecoveryFailed(
-                "the embedded node or device route remained unavailable after one restart (nodeOnline=\(restartedNodeHealthy), readiness=\(String(describing: restartedReadiness)))"
+                "the local SOCKS5 transport did not recover after one restart (\(restartedProbe.detail ?? "Tailscale backend is not ready"))"
             )
         }
 
         requiresForegroundTransportValidation = false
-        debugLog("[TailscaleNodeManager] foreground recovery succeeded after restarting the embedded transport")
+        debugLog("[TailscaleNodeManager] foreground recovery succeeded: authenticated SOCKS5 LocalAPI probe passed after restarting the embedded transport")
     }
 
-    private func nodeBackendRunningAndOnline() async -> Bool {
+    /// Checks the actual authenticated local SOCKS5 listener by requesting
+    /// Tailscale's LocalAPI through it. This deliberately does not touch the
+    /// Remote Pairing endpoint or its port.
+    private func probeEmbeddedTransport() async -> EmbeddedTransportProbe {
         guard let node else {
-            debugLog("[TailscaleNodeManager] foreground status probe found no retained node")
-            return false
+            return .definitivelyClosed("no embedded node is retained")
         }
+
         do {
-            let data = try await node.statusJSON()
-            guard let status = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let backendState = status["BackendState"] as? String,
-                  let selfStatus = status["Self"] as? [String: Any],
-                  let isOnline = selfStatus["Online"] as? Bool else {
-                debugLog("[TailscaleNodeManager] foreground status probe returned an incomplete node status")
-                return false
+            let (sessionConfiguration, loopback) = try await URLSessionConfiguration.tailscaleSession(node)
+            guard let host = loopback.ip, let port = loopback.port else {
+                return .definitivelyClosed("TailscaleKit returned an invalid loopback endpoint")
             }
-            return backendState == "Running" && isOnline
+
+            sessionConfiguration.timeoutIntervalForRequest = Self.localTransportProbeTimeout
+            sessionConfiguration.timeoutIntervalForResource = Self.localTransportProbeTimeout
+
+            var components = URLComponents()
+            components.scheme = "http"
+            components.host = host
+            components.port = port
+            components.path = "/localapi/v0/status"
+            guard let url = components.url else {
+                return .definitivelyClosed("TailscaleKit returned an invalid LocalAPI URL")
+            }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.timeoutInterval = Self.localTransportProbeTimeout
+            let credentials = Data("tsnet:\(loopback.localAPIKey)".utf8).base64EncodedString()
+            request.setValue("Basic \(credentials)", forHTTPHeaderField: "Authorization")
+            request.setValue("localapi", forHTTPHeaderField: "Sec-Tailscale")
+
+            let session = URLSession(configuration: sessionConfiguration)
+            defer { session.invalidateAndCancel() }
+            let (data, response) = try await session.data(for: request)
+            guard let response = response as? HTTPURLResponse else {
+                return .transientFailure("LocalAPI returned a non-HTTP response")
+            }
+            guard response.statusCode == 200 else {
+                if response.statusCode == 401 || response.statusCode == 407 {
+                    return .definitivelyClosed("the local SOCKS5/LocalAPI credentials were rejected (HTTP \(response.statusCode))")
+                }
+                return .backendNotReady("LocalAPI returned HTTP \(response.statusCode)")
+            }
+
+            let status = try JSONDecoder().decode(IpnState.Status.self, from: data)
+            guard status.BackendState == "Running", status.SelfStatus?.Online == true else {
+                return .backendNotReady(
+                    "BackendState=\(status.BackendState), online=\(String(describing: status.SelfStatus?.Online))"
+                )
+            }
+            return .healthy
         } catch {
-            debugLog("[TailscaleNodeManager] foreground in-memory Tailscale status probe failed: \(error.localizedDescription)")
-            return false
+            if Self.isDefinitivelyClosedLocalTransportError(error) {
+                return .definitivelyClosed(error.localizedDescription)
+            }
+            return .transientFailure(error.localizedDescription)
         }
+    }
+
+    private static func isDefinitivelyClosedLocalTransportError(_ error: Error) -> Bool {
+        var currentError: NSError? = error as NSError
+        for _ in 0..<5 {
+            guard let current = currentError else { return false }
+            if let urlError = current as? URLError, urlError.code == .cannotConnectToHost {
+                return true
+            }
+            if current.domain == NSPOSIXErrorDomain, current.code == Int(ECONNREFUSED) {
+                return true
+            }
+            if current.localizedDescription.localizedCaseInsensitiveContains("adapter closed") {
+                return true
+            }
+            currentError = current.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     private func restartEmbeddedTransportForForeground() async throws {
@@ -251,7 +333,7 @@ final class TailscaleNodeManager: ObservableObject {
         } catch {
             debugLog("[TailscaleNodeManager] Minimuxer foreground reset reported: \(error.localizedDescription)")
         }
-        await stop()
+        await stopNode()
         suspendedForBackground = false
         guard let pairingFile = PairingFileManager.shared.fetchPairingFile() else {
             throw TailscaleNodeError.pairingFileUnavailable
@@ -378,7 +460,7 @@ final class TailscaleNodeManager: ObservableObject {
         } catch {
             debugLog("[TailscaleNodeManager] Minimuxer background stop reported: \(error.localizedDescription)")
         }
-        await stop()
+        await stopNode()
     }
 
     private func finishBackgroundSuspension(generation: UInt64) {
@@ -510,6 +592,15 @@ final class TailscaleNodeManager: ObservableObject {
     }
 
     func stop() async {
+        // Explicit teardown waits for a foreground recovery already in flight;
+        // the recovery path itself uses stopNode() to avoid waiting on itself.
+        if let foregroundRecoveryTask {
+            _ = await foregroundRecoveryTask.result
+        }
+        await stopNode()
+    }
+
+    private func stopNode() async {
         if let stoppingTask {
             await stoppingTask.value
             return
@@ -579,7 +670,7 @@ final class TailscaleNodeManager: ObservableObject {
 
     private func cancelInteractiveLogin(generation: UInt64) async {
         guard lifecycleGeneration == generation else { return }
-        await stop()
+        await stopNode()
     }
 
     private static func makeProxyConfiguration(
@@ -633,7 +724,7 @@ private enum TailscaleNodeError: LocalizedError {
         case .unsupportedGatewayBackend: "Embedded Tailscale requires the idevice gateway; other gateway modes remain available without Tailscale."
         case .unsupportedPairingProtocol: "Embedded Tailscale currently requires a Remote Pairing pairing file. Select Remote Pairing in pairing settings."
         case .pairingFileUnavailable: "The Remote Pairing file is unavailable; the embedded transport could not resume."
-        case .foregroundRecoveryFailed(let reason): "Foreground recovery could not restore the embedded device route: \(reason)"
+        case .foregroundRecoveryFailed(let reason): "Foreground recovery could not restore the embedded Tailscale transport: \(reason)"
         }
     }
 }
