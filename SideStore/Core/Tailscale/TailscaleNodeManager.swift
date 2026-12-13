@@ -134,8 +134,10 @@ final class TailscaleNodeManager: ObservableObject {
     private var isTransportStartupActive: Bool {
         guard backgroundManagedWorkCount == 0 else { return true }
         switch state {
-        case .starting, .authenticating: true
-        default: false
+        case .starting, .authenticating:
+            return true
+        default:
+            return false
         }
     }
 
