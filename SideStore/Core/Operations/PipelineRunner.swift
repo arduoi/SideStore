@@ -140,6 +140,11 @@ final class PipelineRunner: Sendable
                 if backgroundTaskID != .invalid {
                     UIApplication.shared.endBackgroundTask(backgroundTaskID)
                 }
+                #if os(iOS)
+                if #available(iOS 17.0, *) {
+                    TailscaleNodeManager.shared.backgroundWorkDidFinish()
+                }
+                #endif
             }
         }
         

@@ -5,6 +5,7 @@ import Foundation
 import Minimuxer
 import SwiftUI
 import TailscaleKit
+import UIKit
 
 @available(iOS 17.0, *)
 private struct SideStoreTailscaleLogger: LogSink {
@@ -55,12 +56,21 @@ final class TailscaleNodeManager: ObservableObject {
     private var logReaderTask: Task<Void, Never>?
     private var cachedLoopback: TailscaleNode.LoopbackConfig?
     private var authURLPresentationGate = AuthURLPresentationGate()
+    private var backgroundLifecycleGeneration: UInt64 = 0
+    private var backgroundSuspensionTask: Task<Void, Never>?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundResumeTask: Task<Void, Error>?
+    private var foregroundRecoveryTask: Task<Void, Error>?
+    private var backgroundManagedWorkCount = 0
+    private var suspendedForBackground = false
+    private var requiresForegroundTransportValidation = false
 
     private init() {}
 
     /// Starts the persistent app-scoped node, opening Tailscale's interactive
     /// browser flow only when the node reports that authorisation is required.
     func authenticate() async throws {
+        defer { backgroundWorkDidFinish() }
         if let stoppingTask {
             await stoppingTask.value
         }
@@ -76,6 +86,310 @@ final class TailscaleNodeManager: ObservableObject {
         guard ConnectionConfig.shared.useTailscaleTransport else { return }
         let proxy = try await prepareForTransportSelection()
         activateTransport(using: proxy)
+    }
+
+    func applicationDidEnterBackground() {
+        if ConnectionConfig.shared.useTailscaleTransport {
+            requiresForegroundTransportValidation = true
+        }
+        scheduleBackgroundSuspension(reason: "application entered background")
+    }
+
+    func applicationWillEnterForeground() {
+        let taskToFinish = backgroundSuspensionTask
+        backgroundLifecycleGeneration &+= 1
+        backgroundSuspensionTask?.cancel()
+        backgroundSuspensionTask = nil
+        endBackgroundTask()
+
+        Task { @MainActor [weak self] in
+            await taskToFinish?.value
+            guard let self else { return }
+            do {
+                try await self.ensureTransportReadyForCurrentState()
+            } catch {
+                debugLog("[TailscaleNodeManager] foreground transport recovery failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func beginBackgroundManagedWork() {
+        backgroundManagedWorkCount += 1
+    }
+
+    func endBackgroundManagedWork() {
+        backgroundManagedWorkCount = max(0, backgroundManagedWorkCount - 1)
+        backgroundWorkDidFinish()
+    }
+
+    /// Called after startup or an authorized app operation completes while the
+    /// app remains backgrounded. The grace starts again from completion.
+    func backgroundWorkDidFinish() {
+        guard UIApplication.shared.applicationState == .background,
+              !AppManager.shared.isActivelyManagingAnyApp,
+              backgroundManagedWorkCount == 0 else { return }
+        scheduleBackgroundSuspension(reason: "background app operation finished")
+    }
+
+    private var isTransportStartupActive: Bool {
+        guard backgroundManagedWorkCount == 0 else { return true }
+        switch state {
+        case .starting, .authenticating: true
+        default: false
+        }
+    }
+
+    /// Called by app readiness checks as well as the foreground lifecycle hook.
+    /// A single flight prevents Refresh All and the lifecycle callback from
+    /// restarting the same node twice.
+    func ensureTransportReadyForCurrentState() async throws {
+        guard ConnectionConfig.shared.useTailscaleTransport else {
+            requiresForegroundTransportValidation = false
+            return
+        }
+        if let foregroundRecoveryTask {
+            try await foregroundRecoveryTask.value
+            return
+        }
+        guard requiresForegroundTransportValidation || suspendedForBackground else {
+            try await resumeAfterBackgroundSuspension()
+            try await startIfConfigured()
+            return
+        }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { throw TailscaleNodeError.nodeReleased }
+            self.beginBackgroundManagedWork()
+            defer { self.endBackgroundManagedWork() }
+            try await self.recoverForegroundTransport()
+        }
+        foregroundRecoveryTask = task
+        do {
+            try await task.value
+            foregroundRecoveryTask = nil
+        } catch {
+            foregroundRecoveryTask = nil
+            throw error
+        }
+    }
+
+    private func recoverForegroundTransport() async throws {
+        if suspendedForBackground {
+            try await resumeAfterBackgroundSuspension()
+        } else {
+            try await startIfConfigured()
+        }
+
+        let nodeHealthy = await nodeBackendRunningAndOnline()
+        let readiness = await minimuxer.core.isReady(withNetworkCheck: false, withDDIMountCheck: false)
+        let deviceReady: Bool
+        if case .success(true) = readiness {
+            deviceReady = true
+        } else {
+            deviceReady = false
+        }
+
+        guard ForegroundTransportRecoveryPolicy.shouldRestart(
+            nodeBackendRunningAndOnline: nodeHealthy,
+            deviceReady: deviceReady
+        ) else {
+            requiresForegroundTransportValidation = false
+            debugLog("[TailscaleNodeManager] foreground validation passed: embedded node online and Minimuxer ready")
+            return
+        }
+
+        debugLog("[TailscaleNodeManager] foreground validation failed (cachedState=\(state.description), nodeOnline=\(nodeHealthy), deviceReady=\(deviceReady), readiness=\(String(describing: readiness))); restarting stale embedded transport")
+        try await restartEmbeddedTransportForForeground()
+
+        let restartedNodeHealthy = await nodeBackendRunningAndOnline()
+        let restartedReadiness = await minimuxer.core.isReady(withNetworkCheck: false, withDDIMountCheck: false)
+        let restartedDeviceReady: Bool
+        if case .success(true) = restartedReadiness {
+            restartedDeviceReady = true
+        } else {
+            restartedDeviceReady = false
+        }
+        guard !ForegroundTransportRecoveryPolicy.shouldRestart(
+            nodeBackendRunningAndOnline: restartedNodeHealthy,
+            deviceReady: restartedDeviceReady
+        ) else {
+            throw TailscaleNodeError.foregroundRecoveryFailed(
+                "the embedded node or device route remained unavailable after one restart (nodeOnline=\(restartedNodeHealthy), readiness=\(String(describing: restartedReadiness)))"
+            )
+        }
+
+        requiresForegroundTransportValidation = false
+        debugLog("[TailscaleNodeManager] foreground recovery succeeded after restarting the embedded transport")
+    }
+
+    private func nodeBackendRunningAndOnline() async -> Bool {
+        guard let node else {
+            debugLog("[TailscaleNodeManager] foreground status probe found no retained node")
+            return false
+        }
+        do {
+            let data = try await node.statusJSON()
+            guard let status = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let backendState = status["BackendState"] as? String,
+                  let selfStatus = status["Self"] as? [String: Any],
+                  let isOnline = selfStatus["Online"] as? Bool else {
+                debugLog("[TailscaleNodeManager] foreground status probe returned an incomplete node status")
+                return false
+            }
+            return backendState == "Running" && isOnline
+        } catch {
+            debugLog("[TailscaleNodeManager] foreground in-memory Tailscale status probe failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func restartEmbeddedTransportForForeground() async throws {
+        do {
+            try await minimuxerStop()
+        } catch {
+            debugLog("[TailscaleNodeManager] Minimuxer foreground reset reported: \(error.localizedDescription)")
+        }
+        await stop()
+        suspendedForBackground = false
+        guard let pairingFile = PairingFileManager.shared.fetchPairingFile() else {
+            throw TailscaleNodeError.pairingFileUnavailable
+        }
+        try await AppBootManager.shared.startMinimuxer(pairingFile: pairingFile)
+    }
+
+    /// Restart a transport which was deliberately suspended during background
+    /// idle. This is also used by an explicitly authorized refresh that resumes
+    /// while the app is still backgrounded.
+    func resumeAfterBackgroundSuspension() async throws {
+        if let suspensionTask = backgroundSuspensionTask {
+            let generation = backgroundLifecycleGeneration
+            suspensionTask.cancel()
+            await suspensionTask.value
+            if backgroundLifecycleGeneration == generation {
+                backgroundSuspensionTask = nil
+            }
+        }
+        guard suspendedForBackground else { return }
+        guard ConnectionConfig.shared.useTailscaleTransport else {
+            suspendedForBackground = false
+            return
+        }
+        if let backgroundResumeTask {
+            try await backgroundResumeTask.value
+            return
+        }
+        guard let pairingFile = PairingFileManager.shared.fetchPairingFile() else {
+            throw TailscaleNodeError.pairingFileUnavailable
+        }
+
+        let task = Task { @MainActor in
+            try await AppBootManager.shared.startMinimuxer(pairingFile: pairingFile)
+        }
+        backgroundResumeTask = task
+        do {
+            try await task.value
+            suspendedForBackground = false
+            backgroundResumeTask = nil
+            debugLog("[TailscaleNodeManager] embedded transport resumed after background suspension")
+        } catch {
+            backgroundResumeTask = nil
+            throw error
+        }
+    }
+
+    private func scheduleBackgroundSuspension(reason: String) {
+        guard ConnectionConfig.shared.useTailscaleTransport else { return }
+
+        backgroundLifecycleGeneration &+= 1
+        let generation = backgroundLifecycleGeneration
+        backgroundSuspensionTask?.cancel()
+        endBackgroundTask()
+
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(
+            withName: "EmbeddedTailscaleHandoffGrace"
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.backgroundTaskExpired(generation: generation)
+            }
+        }
+        debugLog("[TailscaleNodeManager] background idle grace started after \(reason) (20s)")
+
+        backgroundSuspensionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await Task.sleep(nanoseconds: BackgroundTransportSuspensionPolicy.handoffGraceNanoseconds)
+            } catch {
+                self.finishBackgroundSuspension(generation: generation)
+                return
+            }
+
+            guard generation == self.backgroundLifecycleGeneration else { return }
+            let hasActiveOperation = AppManager.shared.isActivelyManagingAnyApp || self.isTransportStartupActive
+            guard BackgroundTransportSuspensionPolicy.shouldSuspend(
+                isBackground: UIApplication.shared.applicationState == .background,
+                isTransportConfigured: ConnectionConfig.shared.useTailscaleTransport,
+                hasActiveOperation: hasActiveOperation,
+                graceElapsed: true
+            ) else {
+                if hasActiveOperation {
+                    debugLog("[TailscaleNodeManager] idle suspension deferred until active app/transport work finishes")
+                }
+                self.finishBackgroundSuspension(generation: generation)
+                return
+            }
+
+            self.suspendedForBackground = true
+            await self.suspendEmbeddedTransportForBackground()
+            debugLog("[TailscaleNodeManager] embedded node, SOCKS5 listener, path observer, and retained gateway suspended while idle")
+            self.finishBackgroundSuspension(generation: generation)
+        }
+    }
+
+    private func backgroundTaskExpired(generation: UInt64) {
+        guard generation == backgroundLifecycleGeneration else { return }
+        debugLog("[TailscaleNodeManager] background handoff grace expired")
+        let expiredTaskID = backgroundTaskID
+        backgroundTaskID = .invalid
+        if expiredTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(expiredTaskID)
+        }
+        backgroundLifecycleGeneration &+= 1
+        let expiredGeneration = backgroundLifecycleGeneration
+        backgroundSuspensionTask?.cancel()
+        backgroundSuspensionTask = Task { @MainActor [weak self] in
+            guard let self,
+                  UIApplication.shared.applicationState == .background,
+                  ConnectionConfig.shared.useTailscaleTransport,
+                  !AppManager.shared.isActivelyManagingAnyApp,
+                  !self.isTransportStartupActive else {
+                return
+            }
+            self.suspendedForBackground = true
+            await self.suspendEmbeddedTransportForBackground()
+            self.finishBackgroundSuspension(generation: expiredGeneration)
+        }
+    }
+
+    private func suspendEmbeddedTransportForBackground() async {
+        do {
+            try await minimuxerStop()
+        } catch {
+            debugLog("[TailscaleNodeManager] Minimuxer background stop reported: \(error.localizedDescription)")
+        }
+        await stop()
+    }
+
+    private func finishBackgroundSuspension(generation: UInt64) {
+        guard generation == backgroundLifecycleGeneration else { return }
+        backgroundSuspensionTask = nil
+        endBackgroundTask()
+    }
+
+    private func endBackgroundTask() {
+        let taskID = backgroundTaskID
+        backgroundTaskID = .invalid
+        guard taskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(taskID)
     }
 
     /// Starts and validates the node without changing persisted connection
@@ -305,6 +619,8 @@ private enum TailscaleNodeError: LocalizedError {
     case nonLoopbackProxy
     case unsupportedGatewayBackend
     case unsupportedPairingProtocol
+    case pairingFileUnavailable
+    case foregroundRecoveryFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -314,6 +630,8 @@ private enum TailscaleNodeError: LocalizedError {
         case .nonLoopbackProxy: "TailscaleKit returned a non-loopback SOCKS5 endpoint; refusing to send proxy credentials."
         case .unsupportedGatewayBackend: "Embedded Tailscale requires the idevice gateway; other gateway modes remain available without Tailscale."
         case .unsupportedPairingProtocol: "Embedded Tailscale currently requires a Remote Pairing pairing file. Select Remote Pairing in pairing settings."
+        case .pairingFileUnavailable: "The Remote Pairing file is unavailable; the embedded transport could not resume."
+        case .foregroundRecoveryFailed(let reason): "Foreground recovery could not restore the embedded device route: \(reason)"
         }
     }
 }

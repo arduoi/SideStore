@@ -38,6 +38,55 @@ private enum ExpectedFailure: Error {
 }
 
 final class EmbeddedTailscaleSupportTests: XCTestCase {
+    func testForegroundRecoveryUsesLiveStatusAndReadiness() {
+        XCTAssertFalse(ForegroundTransportRecoveryPolicy.shouldRestart(
+            nodeBackendRunningAndOnline: true,
+            deviceReady: true
+        ))
+        XCTAssertTrue(ForegroundTransportRecoveryPolicy.shouldRestart(
+            nodeBackendRunningAndOnline: true,
+            deviceReady: false
+        ), "a cached connected state must not mask a stale device route")
+        XCTAssertTrue(ForegroundTransportRecoveryPolicy.shouldRestart(
+            nodeBackendRunningAndOnline: false,
+            deviceReady: true
+        ))
+    }
+
+    func testBackgroundTransportSuspensionWaitsForGraceAndActiveWork() {
+        XCTAssertEqual(BackgroundTransportSuspensionPolicy.handoffGraceNanoseconds, 20_000_000_000)
+        XCTAssertFalse(BackgroundTransportSuspensionPolicy.shouldSuspend(
+            isBackground: true,
+            isTransportConfigured: true,
+            hasActiveOperation: false,
+            graceElapsed: false
+        ))
+        XCTAssertFalse(BackgroundTransportSuspensionPolicy.shouldSuspend(
+            isBackground: true,
+            isTransportConfigured: true,
+            hasActiveOperation: true,
+            graceElapsed: true
+        ))
+        XCTAssertFalse(BackgroundTransportSuspensionPolicy.shouldSuspend(
+            isBackground: false,
+            isTransportConfigured: true,
+            hasActiveOperation: false,
+            graceElapsed: true
+        ))
+        XCTAssertFalse(BackgroundTransportSuspensionPolicy.shouldSuspend(
+            isBackground: true,
+            isTransportConfigured: false,
+            hasActiveOperation: false,
+            graceElapsed: true
+        ))
+        XCTAssertTrue(BackgroundTransportSuspensionPolicy.shouldSuspend(
+            isBackground: true,
+            isTransportConfigured: true,
+            hasActiveOperation: false,
+            graceElapsed: true
+        ))
+    }
+
     @MainActor
     func testOverlappingStartupRequestsShareOneOperation() async throws {
         let gate = AsyncSingleFlight<String>()

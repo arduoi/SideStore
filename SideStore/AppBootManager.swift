@@ -31,6 +31,18 @@ public final class AppBootManager {
     
 
     public nonisolated func startMinimuxer(pairingFile: String) async throws {
+        #if os(iOS)
+        if #available(iOS 17.0, *) {
+            await TailscaleNodeManager.shared.beginBackgroundManagedWork()
+        }
+        #endif
+        defer {
+            #if os(iOS)
+            if #available(iOS 17.0, *) {
+                Task { @MainActor in TailscaleNodeManager.shared.endBackgroundManagedWork() }
+            }
+            #endif
+        }
         debugLog("[AppBootManager] startMinimuxer() entered")
         defer { debugLog("[AppBootManager] startMinimuxer() exited") }
         syncMinimuxerBackendFromUserDefaults()

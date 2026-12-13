@@ -83,6 +83,29 @@ public enum AsyncSequenceDrainer {
     }
 }
 
+/// Keeps the embedded transport available briefly for an iOS Settings handoff,
+/// but permits teardown once that grace expires and no app operation is active.
+public enum BackgroundTransportSuspensionPolicy {
+    public static let handoffGraceNanoseconds: UInt64 = 20_000_000_000
+
+    public static func shouldSuspend(
+        isBackground: Bool,
+        isTransportConfigured: Bool,
+        hasActiveOperation: Bool,
+        graceElapsed: Bool
+    ) -> Bool {
+        isBackground && isTransportConfigured && !hasActiveOperation && graceElapsed
+    }
+}
+
+/// Decides foreground recovery from live Tailscale and device readiness, never
+/// from the manager's cached `.connected` presentation state.
+public enum ForegroundTransportRecoveryPolicy {
+    public static func shouldRestart(nodeBackendRunningAndOnline: Bool, deviceReady: Bool) -> Bool {
+        !nodeBackendRunningAndOnline || !deviceReady
+    }
+}
+
 /// Runs a fallible preparation step before applying settings. The commit closure
 /// is never called when preparation fails, preserving the previous configuration.
 @MainActor

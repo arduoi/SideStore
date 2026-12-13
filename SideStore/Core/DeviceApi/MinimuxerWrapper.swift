@@ -211,7 +211,7 @@ public func isMinimuxerReady() async -> Result<Bool, MinimuxerError> {
             return .failure(.notReachable("Embedded Tailscale requires iOS 17 or later."))
         }
         do {
-            try await TailscaleNodeManager.shared.startIfConfigured()
+            try await TailscaleNodeManager.shared.ensureTransportReadyForCurrentState()
         } catch {
             return .failure(.notReachable("Embedded Tailscale failed: \(error.localizedDescription)"))
         }
@@ -233,7 +233,7 @@ public func ensureMinimuxerReady() async throws {
             throw OperationError.notReachable(reason: "Embedded Tailscale requires iOS 17 or later.")
         }
         do {
-            try await TailscaleNodeManager.shared.startIfConfigured()
+            try await TailscaleNodeManager.shared.ensureTransportReadyForCurrentState()
         } catch {
             throw OperationError.notReachable(reason: "Embedded Tailscale failed: \(error.localizedDescription)")
         }
