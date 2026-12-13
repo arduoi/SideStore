@@ -214,22 +214,22 @@ final class TailscaleNodeManager: ObservableObject {
         }
 
         let probe = await probeEmbeddedTransport()
-        guard ForegroundTransportRecoveryPolicy.shouldRestartEmbeddedNode(for: probe.policyResult) else {
-            switch probe {
-            case .healthy:
-                requiresForegroundTransportValidation = false
-                debugLog("[TailscaleNodeManager] foreground transport validation passed: authenticated SOCKS5 LocalAPI probe succeeded and Tailscale is online")
-                return
-            case .transientFailure(let reason):
-                throw TailscaleNodeError.foregroundRecoveryFailed(
-                    "the local SOCKS5 probe timed out or failed transiently; the retained node was left intact (\(reason))"
-                )
-            case .backendNotReady(let reason):
-                throw TailscaleNodeError.foregroundRecoveryFailed(
-                    "the local SOCKS5/LocalAPI responded, but Tailscale is not online (\(reason))"
-                )
-            case .definitivelyClosed:
-                break
+        switch probe {
+        case .healthy:
+            requiresForegroundTransportValidation = false
+            debugLog("[TailscaleNodeManager] foreground transport validation passed: authenticated SOCKS5 LocalAPI probe succeeded and Tailscale is online")
+            return
+        case .transientFailure(let reason):
+            throw TailscaleNodeError.foregroundRecoveryFailed(
+                "the local SOCKS5 probe timed out or failed transiently; the retained node was left intact (\(reason))"
+            )
+        case .backendNotReady(let reason):
+            throw TailscaleNodeError.foregroundRecoveryFailed(
+                "the local SOCKS5/LocalAPI responded, but Tailscale is not online (\(reason))"
+            )
+        case .definitivelyClosed:
+            guard ForegroundTransportRecoveryPolicy.shouldRestartEmbeddedNode(for: probe.policyResult) else {
+                throw TailscaleNodeError.foregroundRecoveryFailed("the local SOCKS5 transport is closed but recovery was not authorised")
             }
         }
 
