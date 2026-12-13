@@ -40,16 +40,25 @@ jobs:
       - name: Test Tailscale lifecycle and settings helpers on Linux
         run: swift test --package-path Dependencies/TailscaleLifecycleSupport
 
+      - name: Test cellular retained-session readiness policy on Linux
+        run: bash scripts/ci/test-cellular-handoff-policy.sh
+
       - name: Set up Rust for tunnel timeout tests
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Test bounded Rust tunnel setup
+      - name: Test cancellation-safe Rust tunnel paths
+        working-directory: Dependencies/minimuxer/DeviceGateway/idevice-source
         run: |
-          cargo test --locked \
-            --manifest-path Dependencies/minimuxer/DeviceGateway/idevice-source/Cargo.toml \
-            -p idevice-ffi --lib --no-default-features \
+          cargo test --locked -p jktcp --lib -- --test-threads=1
+          cargo test --locked -p idevice --lib --no-default-features \
+            --features ring,remote_pairing,rsd \
+            remote_pairing::rp_pairing_file::tests:: -- --test-threads=1
+          cargo test --locked -p idevice-ffi --lib --no-default-features \
             --features ring,full \
-            transport_tests::stalled_
+            lockdown::tests:: -- --test-threads=1
+          cargo test --locked -p idevice-ffi --lib --no-default-features \
+            --features ring,full \
+            transport_tests::stalled_ -- --test-threads=1
 
   build:
     needs: focused-regression-test
