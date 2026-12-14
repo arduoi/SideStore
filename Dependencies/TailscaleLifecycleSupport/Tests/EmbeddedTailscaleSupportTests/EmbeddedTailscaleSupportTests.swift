@@ -41,42 +41,12 @@ final class EmbeddedTailscaleSupportTests: XCTestCase {
     func testForegroundRecoveryRestartsOnlyForDefinitivelyClosedLocalTransport() {
         XCTAssertFalse(ForegroundTransportRecoveryPolicy.shouldRestartEmbeddedNode(for: .healthy))
         XCTAssertTrue(ForegroundTransportRecoveryPolicy.shouldRestartEmbeddedNode(for: .definitivelyClosed))
+        XCTAssertFalse(ForegroundTransportRecoveryPolicy.shouldRestartEmbeddedNode(
+            for: .definitivelyClosed,
+            retainedTunnelIsHealthy: true
+        ))
         XCTAssertFalse(ForegroundTransportRecoveryPolicy.shouldRestartEmbeddedNode(for: .transientFailure))
         XCTAssertFalse(ForegroundTransportRecoveryPolicy.shouldRestartEmbeddedNode(for: .backendNotReady))
-    }
-
-    func testBackgroundTransportSuspensionWaitsForGraceAndActiveWork() {
-        XCTAssertEqual(BackgroundTransportSuspensionPolicy.handoffGraceNanoseconds, 20_000_000_000)
-        XCTAssertFalse(BackgroundTransportSuspensionPolicy.shouldSuspend(
-            isBackground: true,
-            isTransportConfigured: true,
-            hasActiveOperation: false,
-            graceElapsed: false
-        ))
-        XCTAssertFalse(BackgroundTransportSuspensionPolicy.shouldSuspend(
-            isBackground: true,
-            isTransportConfigured: true,
-            hasActiveOperation: true,
-            graceElapsed: true
-        ))
-        XCTAssertFalse(BackgroundTransportSuspensionPolicy.shouldSuspend(
-            isBackground: false,
-            isTransportConfigured: true,
-            hasActiveOperation: false,
-            graceElapsed: true
-        ))
-        XCTAssertFalse(BackgroundTransportSuspensionPolicy.shouldSuspend(
-            isBackground: true,
-            isTransportConfigured: false,
-            hasActiveOperation: false,
-            graceElapsed: true
-        ))
-        XCTAssertTrue(BackgroundTransportSuspensionPolicy.shouldSuspend(
-            isBackground: true,
-            isTransportConfigured: true,
-            hasActiveOperation: false,
-            graceElapsed: true
-        ))
     }
 
     @MainActor

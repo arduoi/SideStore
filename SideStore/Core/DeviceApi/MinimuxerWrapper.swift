@@ -178,6 +178,23 @@ func bindConnectionConfig() async {
         setOverrideTunnelPeerReachable: { value in Task { @MainActor in config.overrideTunnelPeerReachable = value } },
         getConnectionMode: { config.useLocalVPN && !config.useTailscaleTransport ? .localVPN : .remoteServer },
         isEmbeddedTailscaleTransport: { config.useTailscaleTransport },
+        prepareForEmbeddedTransportReadiness: {
+            #if os(iOS)
+            guard #available(iOS 17.0, *) else {
+                throw MinimuxerError.notReachable("Embedded Tailscale requires iOS 17 or later.")
+            }
+            return try await TailscaleNodeManager.shared.ensureTransportReadyForCurrentState()
+            #else
+            return false
+            #endif
+        },
+        embeddedTransportPathDidChange: {
+            #if os(iOS)
+            if #available(iOS 17.0, *) {
+                await TailscaleNodeManager.shared.networkPathDidChange()
+            }
+            #endif
+        },
         resolveServicePort: { failed in
             guard UserDefaults.standard.isAutoRetryRemotePairingPortEnabled else {
                 return failed
@@ -210,11 +227,6 @@ public func isMinimuxerReady() async -> Result<Bool, MinimuxerError> {
         guard #available(iOS 17.0, *) else {
             return .failure(.notReachable("Embedded Tailscale requires iOS 17 or later."))
         }
-        do {
-            try await TailscaleNodeManager.shared.ensureTransportReadyForCurrentState()
-        } catch {
-            return .failure(.notReachable("Embedded Tailscale failed: \(error.localizedDescription)"))
-        }
     }
     #else
     if ConnectionConfig.shared.useTailscaleTransport {
@@ -223,26 +235,13 @@ public func isMinimuxerReady() async -> Result<Bool, MinimuxerError> {
     #endif
     let withNetworkCheck = !ConnectionConfig.shared.useTailscaleTransport
         && !CellularRefreshManager.shared.isEnabled
-    return await minimuxer.core.isReady(withNetworkCheck: withNetworkCheck)
+    return await minimuxer.core.isReady(
+        withNetworkCheck: withNetworkCheck,
+        withDDIMountCheck: false
+    )
 }
 
 public func ensureMinimuxerReady() async throws {
-    #if os(iOS)
-    if ConnectionConfig.shared.useTailscaleTransport {
-        guard #available(iOS 17.0, *) else {
-            throw OperationError.notReachable(reason: "Embedded Tailscale requires iOS 17 or later.")
-        }
-        do {
-            try await TailscaleNodeManager.shared.ensureTransportReadyForCurrentState()
-        } catch {
-            throw OperationError.notReachable(reason: "Embedded Tailscale failed: \(error.localizedDescription)")
-        }
-    }
-    #else
-    if ConnectionConfig.shared.useTailscaleTransport {
-        throw OperationError.notReachable(reason: "Embedded Tailscale is supported on iOS only.")
-    }
-    #endif
     let usesCellularRefresh = CellularRefreshManager.shared.isEnabled
         && !ConnectionConfig.shared.useTailscaleTransport
     if usesCellularRefresh && UserDefaults.standard.enableEMPforWireguard {
@@ -575,7 +574,7 @@ public final class WirelessPairWrapper {
         }
     }
     
-    public var onRequestPin: ((@escaping (String) -> Void) -> Void)? {
+    public var onRequestPin: ((@escaping (String?) -> Void) -> Void)? {
         get {
             #if !targetEnvironment(simulator)
             return minimuxer.wirelessPair.onRequestPin

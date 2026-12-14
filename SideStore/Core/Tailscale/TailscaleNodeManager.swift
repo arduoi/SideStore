@@ -22,6 +22,27 @@ private struct SideStoreTailscaleLogger: LogSink {
     }
 }
 
+private actor TailscaleLifecycleGate {
+    private var isHeld = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        guard isHeld else {
+            isHeld = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        guard !waiters.isEmpty else {
+            isHeld = false
+            return
+        }
+        waiters.removeFirst().resume()
+    }
+}
+
 @available(iOS 17.0, *)
 @MainActor
 final class TailscaleNodeManager: ObservableObject {
@@ -57,26 +78,62 @@ final class TailscaleNodeManager: ObservableObject {
     private var logReaderTask: Task<Void, Never>?
     private var cachedLoopback: TailscaleNode.LoopbackConfig?
     private var authURLPresentationGate = AuthURLPresentationGate()
-    private var backgroundLifecycleGeneration: UInt64 = 0
-    private var backgroundSuspensionTask: Task<Void, Never>?
-    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-    private var backgroundResumeTask: Task<Void, Error>?
-    private var foregroundRecoveryTask: Task<Void, Error>?
-    private var backgroundManagedWorkCount = 0
-    private var suspendedForBackground = false
+    private var foregroundRecoveryTask: Task<Bool, Error>?
+    private var foregroundRecoveryID: UUID?
     private var requiresForegroundTransportValidation = false
+    private let lifecycleGate = TailscaleLifecycleGate()
 
     private init() {}
 
-    /// Starts the persistent app-scoped node, opening Tailscale's interactive
-    /// browser flow only when the node reports that authorisation is required.
+    private func withLifecycleGate<T>(
+        _ operation: () async throws -> T
+    ) async throws -> T {
+        await lifecycleGate.acquire()
+        do {
+            try Task.checkCancellation()
+            let result = try await operation()
+            await lifecycleGate.release()
+            return result
+        } catch {
+            await lifecycleGate.release()
+            throw error
+        }
+    }
+
+    private func withLifecycleGate<T>(_ operation: () async -> T) async -> T {
+        await lifecycleGate.acquire()
+        let result = await operation()
+        await lifecycleGate.release()
+        return result
+    }
+
+    /// Starts or confirms the persistent app-scoped node. A retained Swift object
+    /// is not considered proof of health; an already-connected node is checked
+    /// through statusJSON(), which does not depend on the cached SOCKS listener.
     func authenticate() async throws {
-        defer { backgroundWorkDidFinish() }
+        if let foregroundRecoveryTask {
+            _ = try await foregroundRecoveryTask.value
+        }
+        try await withLifecycleGate {
+            try await authenticateUnlocked()
+        }
+    }
+
+    private func authenticateUnlocked() async throws {
+        try Task.checkCancellation()
         if let stoppingTask {
             await stoppingTask.value
         }
-        if case .connected = state { return }
+        if case .connected = state, let node {
+            switch await probeBackendStatus(node) {
+            case .online:
+                return
+            case .notReady(let detail), .unavailable(let detail):
+                throw TailscaleNodeError.backendNotReady(detail)
+            }
+        }
 
+        try Task.checkCancellation()
         _ = try await startupFlight.run { [weak self] in
             guard let self else { throw TailscaleNodeError.nodeReleased }
             return try await self.performStartup()
@@ -85,98 +142,88 @@ final class TailscaleNodeManager: ObservableObject {
 
     func startIfConfigured() async throws {
         guard ConnectionConfig.shared.useTailscaleTransport else { return }
-        let proxy = try await prepareForTransportSelection()
+        if let foregroundRecoveryTask {
+            _ = try await foregroundRecoveryTask.value
+        }
+        try await withLifecycleGate {
+            try await startIfConfiguredUnlocked()
+        }
+    }
+
+    private func startIfConfiguredUnlocked() async throws {
+        try Task.checkCancellation()
+        guard ConnectionConfig.shared.useTailscaleTransport else { return }
+        let proxy = try await prepareForTransportSelectionUnlocked()
         activateTransport(using: proxy)
     }
 
     func applicationDidEnterBackground() {
-        if ConnectionConfig.shared.useTailscaleTransport {
-            requiresForegroundTransportValidation = true
-        }
-        scheduleBackgroundSuspension(reason: "application entered background")
+        guard ConnectionConfig.shared.useTailscaleTransport else { return }
+        // Keep the userspace node and retained tunnel intact. iOS may suspend
+        // their maintenance, but tearing them down would discard viable sessions.
+        requiresForegroundTransportValidation = true
+    }
+
+    func networkPathDidChange() {
+        guard !Task.isCancelled,
+              ConnectionConfig.shared.useTailscaleTransport else { return }
+        requiresForegroundTransportValidation = true
     }
 
     func applicationWillEnterForeground() {
-        // Do not rely on the background timer having executed; iOS may have
-        // suspended this process before it got a chance to fire.
-        if ConnectionConfig.shared.useTailscaleTransport {
-            requiresForegroundTransportValidation = true
-        }
-        let taskToFinish = backgroundSuspensionTask
-        backgroundLifecycleGeneration &+= 1
-        backgroundSuspensionTask?.cancel()
-        backgroundSuspensionTask = nil
-        endBackgroundTask()
+        guard ConnectionConfig.shared.useTailscaleTransport else { return }
+        requiresForegroundTransportValidation = true
 
-        Task { @MainActor [weak self] in
-            await taskToFinish?.value
-            guard let self else { return }
-            do {
-                try await self.ensureTransportReadyForCurrentState()
-            } catch {
-                debugLog("[TailscaleNodeManager] foreground transport recovery failed: \(error.localizedDescription)")
+        Task { @MainActor in
+            switch await isMinimuxerReady() {
+            case .success(let ready):
+                debugLog("[TailscaleNodeManager] foreground readiness completed: \(ready)")
+            case .failure(let error):
+                debugLog("[TailscaleNodeManager] foreground readiness failed: \(error.localizedDescription)")
             }
         }
     }
 
-    func beginBackgroundManagedWork() {
-        backgroundManagedWorkCount += 1
-    }
-
-    func endBackgroundManagedWork() {
-        backgroundManagedWorkCount = max(0, backgroundManagedWorkCount - 1)
-        backgroundWorkDidFinish()
-    }
-
-    /// Called after startup or an authorized app operation completes while the
-    /// app remains backgrounded. The grace starts again from completion.
-    func backgroundWorkDidFinish() {
-        guard UIApplication.shared.applicationState == .background,
-              !AppManager.shared.isActivelyManagingAnyApp,
-              backgroundManagedWorkCount == 0 else { return }
-        scheduleBackgroundSuspension(reason: "background app operation finished")
-    }
-
-    private var isTransportStartupActive: Bool {
-        guard backgroundManagedWorkCount == 0 else { return true }
-        switch state {
-        case .starting, .authenticating:
-            return true
-        default:
-            return false
-        }
-    }
-
     /// Called by app readiness checks as well as the foreground lifecycle hook.
-    /// A single flight prevents Refresh All and the lifecycle callback from
-    /// restarting the same node twice.
-    func ensureTransportReadyForCurrentState() async throws {
+    /// A single flight prevents concurrent refresh and scene callbacks from
+    /// restarting the same node twice. The return value permits Minimuxer to
+    /// reuse a tunnel that was independently validated on the existing adapter.
+    func ensureTransportReadyForCurrentState() async throws -> Bool {
         guard ConnectionConfig.shared.useTailscaleTransport else {
             requiresForegroundTransportValidation = false
-            return
+            return false
         }
         if let foregroundRecoveryTask {
-            try await foregroundRecoveryTask.value
-            return
+            return try await foregroundRecoveryTask.value
         }
-        guard requiresForegroundTransportValidation || suspendedForBackground else {
-            try await resumeAfterBackgroundSuspension()
-            try await startIfConfigured()
-            return
+        guard requiresForegroundTransportValidation else {
+            try await withLifecycleGate {
+                try await startIfConfiguredUnlocked()
+            }
+            return false
         }
 
+        let recoveryID = UUID()
         let task = Task { @MainActor [weak self] in
             guard let self else { throw TailscaleNodeError.nodeReleased }
-            self.beginBackgroundManagedWork()
-            defer { self.endBackgroundManagedWork() }
-            try await self.recoverForegroundTransport()
+            return try await self.withLifecycleGate {
+                try await self.recoverForegroundTransport()
+            }
         }
+        foregroundRecoveryID = recoveryID
         foregroundRecoveryTask = task
         do {
-            try await task.value
-            foregroundRecoveryTask = nil
+            let retainedTunnelWasValidated = try await task.value
+            if foregroundRecoveryID == recoveryID {
+                foregroundRecoveryTask = nil
+                foregroundRecoveryID = nil
+            }
+            return retainedTunnelWasValidated
         } catch {
-            foregroundRecoveryTask = nil
+            if foregroundRecoveryID == recoveryID {
+                foregroundRecoveryTask = nil
+                foregroundRecoveryID = nil
+            }
             throw error
         }
     }
@@ -204,58 +251,57 @@ final class TailscaleNodeManager: ObservableObject {
         }
     }
 
-    private static let localTransportProbeTimeout: TimeInterval = 5
-
-    private func recoverForegroundTransport() async throws {
-        if suspendedForBackground {
-            try await resumeAfterBackgroundSuspension()
-        } else {
-            try await startIfConfigured()
-        }
-
-        let probe = await probeEmbeddedTransport()
-        switch probe {
-        case .healthy:
-            requiresForegroundTransportValidation = false
-            debugLog("[TailscaleNodeManager] foreground transport validation passed: authenticated SOCKS5 LocalAPI probe succeeded and Tailscale is online")
-            return
-        case .transientFailure(let reason):
-            throw TailscaleNodeError.foregroundRecoveryFailed(
-                "the local SOCKS5 probe timed out or failed transiently; the retained node was left intact (\(reason))"
-            )
-        case .backendNotReady(let reason):
-            throw TailscaleNodeError.foregroundRecoveryFailed(
-                "the local SOCKS5/LocalAPI responded, but Tailscale is not online (\(reason))"
-            )
-        case .definitivelyClosed:
-            guard ForegroundTransportRecoveryPolicy.shouldRestartEmbeddedNode(for: probe.policyResult) else {
-                throw TailscaleNodeError.foregroundRecoveryFailed("the local SOCKS5 transport is closed but recovery was not authorised")
-            }
-        }
-
-        let closedReason = probe.detail ?? "the local SOCKS5 listener is closed"
-        debugLog("[TailscaleNodeManager] foreground SOCKS5 probe found a definitively closed local transport (\(closedReason)); restarting the embedded node and dependent Minimuxer state")
-        try await restartEmbeddedTransportForForeground()
-
-        let restartedProbe = await probeEmbeddedTransport()
-        guard case .healthy = restartedProbe else {
-            throw TailscaleNodeError.foregroundRecoveryFailed(
-                "the local SOCKS5 transport did not recover after one restart (\(restartedProbe.detail ?? "Tailscale backend is not ready"))"
-            )
-        }
-
-        requiresForegroundTransportValidation = false
-        debugLog("[TailscaleNodeManager] foreground recovery succeeded: authenticated SOCKS5 LocalAPI probe passed after restarting the embedded transport")
+    private enum EmbeddedBackendStatus {
+        case online
+        case notReady(String)
+        case unavailable(String)
     }
 
-    /// Checks the actual authenticated local SOCKS5 listener by requesting
-    /// Tailscale's LocalAPI through it. This deliberately does not touch the
-    /// Remote Pairing endpoint or its port.
+    private static let localTransportProbeTimeout: TimeInterval = 5
+
     private func probeEmbeddedTransport() async -> EmbeddedTransportProbe {
         guard let node else {
             return .definitivelyClosed("no embedded node is retained")
         }
 
+        // Read tsnet's in-memory status independently from loopback(). The
+        // status endpoint served through SOCKS can fail precisely when iOS has
+        // reclaimed the cached loopback listener.
+        let backendStatus = await probeBackendStatus(node)
+        let localProbe = await probeLocalSOCKSTransport(node)
+        switch localProbe {
+        case .healthy:
+            switch backendStatus {
+            case .online:
+                return .healthy
+            case .notReady(let reason):
+                return .backendNotReady(reason)
+            case .unavailable(let reason):
+                return .backendNotReady("statusJSON() could not confirm backend health: \(reason)")
+            }
+        case .definitivelyClosed, .transientFailure, .backendNotReady:
+            return localProbe
+        }
+    }
+
+    private func probeBackendStatus(_ node: TailscaleNode) async -> EmbeddedBackendStatus {
+        do {
+            let data = try await node.statusJSON()
+            let status = try JSONDecoder().decode(IpnState.Status.self, from: data)
+            guard status.BackendState == "Running", status.SelfStatus?.Online == true else {
+                return .notReady(
+                    "BackendState=\(status.BackendState), online=\(String(describing: status.SelfStatus?.Online))"
+                )
+            }
+            return .online
+        } catch {
+            return .unavailable(error.localizedDescription)
+        }
+    }
+
+    /// Exercises the authenticated local SOCKS5 listener without using the
+    /// cached endpoint to infer whether tsnet's in-memory backend is alive.
+    private func probeLocalSOCKSTransport(_ node: TailscaleNode) async -> EmbeddedTransportProbe {
         do {
             let (sessionConfiguration, loopback) = try await URLSessionConfiguration.tailscaleSession(node)
             guard let host = loopback.ip, let port = loopback.port else {
@@ -283,22 +329,15 @@ final class TailscaleNodeManager: ObservableObject {
 
             let session = URLSession(configuration: sessionConfiguration)
             defer { session.invalidateAndCancel() }
-            let (data, response) = try await session.data(for: request)
+            let (_, response) = try await session.data(for: request)
             guard let response = response as? HTTPURLResponse else {
                 return .transientFailure("LocalAPI returned a non-HTTP response")
             }
             guard response.statusCode == 200 else {
                 if response.statusCode == 401 || response.statusCode == 407 {
-                    return .definitivelyClosed("the local SOCKS5/LocalAPI credentials were rejected (HTTP \(response.statusCode))")
+                    return .definitivelyClosed("local SOCKS5/LocalAPI credentials rejected (HTTP \(response.statusCode))")
                 }
                 return .backendNotReady("LocalAPI returned HTTP \(response.statusCode)")
-            }
-
-            let status = try JSONDecoder().decode(IpnState.Status.self, from: data)
-            guard status.BackendState == "Running", status.SelfStatus?.Online == true else {
-                return .backendNotReady(
-                    "BackendState=\(status.BackendState), online=\(String(describing: status.SelfStatus?.Online))"
-                )
             }
             return .healthy
         } catch {
@@ -307,6 +346,104 @@ final class TailscaleNodeManager: ObservableObject {
             }
             return .transientFailure(error.localizedDescription)
         }
+    }
+
+    private func recoverForegroundTransport() async throws -> Bool {
+        guard !Task.isCancelled else { throw CancellationError() }
+        switch state {
+        case .starting, .authenticating:
+            try await authenticateUnlocked()
+        default:
+            break
+        }
+        guard !Task.isCancelled else { throw CancellationError() }
+
+        if node == nil {
+            let proxy = try await prepareForTransportSelectionUnlocked()
+            guard !Task.isCancelled else { throw CancellationError() }
+            activateTransport(using: proxy)
+        } else {
+            try installProxyIfSelected()
+        }
+        guard !Task.isCancelled else { throw CancellationError() }
+
+        let probe = await probeEmbeddedTransport()
+        guard !Task.isCancelled else { throw CancellationError() }
+        switch probe {
+        case .healthy:
+            requiresForegroundTransportValidation = false
+            debugLog("[TailscaleNodeManager] foreground validation passed: statusJSON and authenticated local SOCKS5/LocalAPI checks both succeeded")
+            return false
+        case .transientFailure(let reason):
+            throw TailscaleNodeError.foregroundRecoveryFailed(
+                "the local transport probe failed transiently; the retained node and sessions were left intact (\(reason))"
+            )
+        case .backendNotReady(let reason):
+            let retainedTunnelResult = await minimuxer.core.probeRetainedRPPairingTunnel()
+            guard !Task.isCancelled else { throw CancellationError() }
+            switch retainedTunnelResult {
+            case .alive:
+                // The backend status and device session are independent signals.
+                // Retain a live RSD-verified CDTunnel, but keep validation pending
+                // because the node backend itself has not recovered.
+                debugLog("[TailscaleNodeManager] backend status is not ready, but the retained Remote Pairing CDTunnel passed a fresh RSD probe; preserving it")
+                return true
+            case .transientFailure:
+                throw TailscaleNodeError.foregroundRecoveryFailed(
+                    "the Tailscale backend is not ready and the retained Remote Pairing probe was inconclusive; the node and session were preserved (\(reason))"
+                )
+            case .stale:
+                throw TailscaleNodeError.backendNotReady(
+                    "the Tailscale backend is not ready and the retained Remote Pairing adapter is stale (\(reason))"
+                )
+            case .notAvailable:
+                throw TailscaleNodeError.backendNotReady(reason)
+            }
+        case .definitivelyClosed(let closedReason):
+            let retainedTunnelResult = await minimuxer.core.probeRetainedRPPairingTunnel()
+            guard !Task.isCancelled else { throw CancellationError() }
+            switch retainedTunnelResult {
+            case .alive:
+                // The SOCKS loopback may be stale while the independent Remote
+                // Pairing adapter still carries a working device session.
+                // Preserve both node and adapter; Minimuxer consumes this exact
+                // validation rather than issuing a duplicate RSD request.
+                debugLog("[TailscaleNodeManager] local SOCKS listener is closed, but the retained Remote Pairing CDTunnel passed a fresh RSD probe; preserving it")
+                return true
+            case .transientFailure:
+                throw TailscaleNodeError.foregroundRecoveryFailed(
+                    "the local SOCKS listener is closed, but the retained Remote Pairing probe was inconclusive; the node and session were preserved"
+                )
+            case .notAvailable:
+                debugLog("[TailscaleNodeManager] local SOCKS listener is closed and no matching retained Remote Pairing tunnel is available")
+            case .stale:
+                debugLog("[TailscaleNodeManager] local SOCKS listener is closed and the retained Remote Pairing adapter was confirmed stale")
+            }
+
+            guard ForegroundTransportRecoveryPolicy.shouldRestartEmbeddedNode(
+                for: probe.policyResult,
+                retainedTunnelIsHealthy: false
+            ) else {
+                throw TailscaleNodeError.foregroundRecoveryFailed(
+                    "the local SOCKS transport is closed but recovery was not authorised (\(closedReason))"
+                )
+            }
+            debugLog("[TailscaleNodeManager] restarting the embedded node and dependent Minimuxer state after definitive local failure: \(closedReason)")
+        }
+
+        guard !Task.isCancelled else { throw CancellationError() }
+        try await restartEmbeddedTransportForForeground()
+
+        let restartedProbe = await probeEmbeddedTransport()
+        guard case .healthy = restartedProbe else {
+            throw TailscaleNodeError.foregroundRecoveryFailed(
+                "the local SOCKS transport did not recover after one restart (\(restartedProbe.detail ?? "Tailscale backend is not ready"))"
+            )
+        }
+
+        requiresForegroundTransportValidation = false
+        debugLog("[TailscaleNodeManager] foreground recovery succeeded after one serialized embedded-transport restart")
+        return false
     }
 
     private static func isDefinitivelyClosedLocalTransportError(_ error: Error) -> Bool {
@@ -328,159 +465,37 @@ final class TailscaleNodeManager: ObservableObject {
     }
 
     private func restartEmbeddedTransportForForeground() async throws {
+        guard let pairingFile = PairingFileManager.shared.fetchPairingFile() else {
+            throw TailscaleNodeError.pairingFileUnavailable
+        }
         do {
             try await minimuxerStop()
         } catch {
             debugLog("[TailscaleNodeManager] Minimuxer foreground reset reported: \(error.localizedDescription)")
         }
         await stopNode()
-        suspendedForBackground = false
-        guard let pairingFile = PairingFileManager.shared.fetchPairingFile() else {
-            throw TailscaleNodeError.pairingFileUnavailable
-        }
-        try await AppBootManager.shared.startMinimuxer(pairingFile: pairingFile)
-    }
 
-    /// Restart a transport which was deliberately suspended during background
-    /// idle. This is also used by an explicitly authorized refresh that resumes
-    /// while the app is still backgrounded.
-    func resumeAfterBackgroundSuspension() async throws {
-        if let suspensionTask = backgroundSuspensionTask {
-            let generation = backgroundLifecycleGeneration
-            suspensionTask.cancel()
-            await suspensionTask.value
-            if backgroundLifecycleGeneration == generation {
-                backgroundSuspensionTask = nil
-            }
-        }
-        guard suspendedForBackground else { return }
-        guard ConnectionConfig.shared.useTailscaleTransport else {
-            suspendedForBackground = false
-            return
-        }
-        if let backgroundResumeTask {
-            try await backgroundResumeTask.value
-            return
-        }
-        guard let pairingFile = PairingFileManager.shared.fetchPairingFile() else {
-            throw TailscaleNodeError.pairingFileUnavailable
-        }
-
-        let task = Task { @MainActor in
-            try await AppBootManager.shared.startMinimuxer(pairingFile: pairingFile)
-        }
-        backgroundResumeTask = task
-        do {
-            try await task.value
-            suspendedForBackground = false
-            backgroundResumeTask = nil
-            debugLog("[TailscaleNodeManager] embedded transport resumed after background suspension")
-        } catch {
-            backgroundResumeTask = nil
-            throw error
-        }
-    }
-
-    private func scheduleBackgroundSuspension(reason: String) {
-        guard ConnectionConfig.shared.useTailscaleTransport else { return }
-
-        backgroundLifecycleGeneration &+= 1
-        let generation = backgroundLifecycleGeneration
-        backgroundSuspensionTask?.cancel()
-        endBackgroundTask()
-
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(
-            withName: "EmbeddedTailscaleHandoffGrace"
-        ) { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.backgroundTaskExpired(generation: generation)
-            }
-        }
-        debugLog("[TailscaleNodeManager] background idle grace started after \(reason) (20s)")
-
-        backgroundSuspensionTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                try await Task.sleep(nanoseconds: BackgroundTransportSuspensionPolicy.handoffGraceNanoseconds)
-            } catch {
-                self.finishBackgroundSuspension(generation: generation)
-                return
-            }
-
-            guard generation == self.backgroundLifecycleGeneration else { return }
-            let hasActiveOperation = AppManager.shared.isActivelyManagingAnyApp || self.isTransportStartupActive
-            guard BackgroundTransportSuspensionPolicy.shouldSuspend(
-                isBackground: UIApplication.shared.applicationState == .background,
-                isTransportConfigured: ConnectionConfig.shared.useTailscaleTransport,
-                hasActiveOperation: hasActiveOperation,
-                graceElapsed: true
-            ) else {
-                if hasActiveOperation {
-                    debugLog("[TailscaleNodeManager] idle suspension deferred until active app/transport work finishes")
-                }
-                self.finishBackgroundSuspension(generation: generation)
-                return
-            }
-
-            self.suspendedForBackground = true
-            await self.suspendEmbeddedTransportForBackground()
-            debugLog("[TailscaleNodeManager] embedded node, SOCKS5 listener, path observer, and retained gateway suspended while idle")
-            self.finishBackgroundSuspension(generation: generation)
-        }
-    }
-
-    private func backgroundTaskExpired(generation: UInt64) {
-        guard generation == backgroundLifecycleGeneration else { return }
-        debugLog("[TailscaleNodeManager] background handoff grace expired")
-        let expiredTaskID = backgroundTaskID
-        backgroundTaskID = .invalid
-        if expiredTaskID != .invalid {
-            UIApplication.shared.endBackgroundTask(expiredTaskID)
-        }
-        backgroundLifecycleGeneration &+= 1
-        let expiredGeneration = backgroundLifecycleGeneration
-        backgroundSuspensionTask?.cancel()
-        backgroundSuspensionTask = Task { @MainActor [weak self] in
-            guard let self,
-                  UIApplication.shared.applicationState == .background,
-                  ConnectionConfig.shared.useTailscaleTransport,
-                  !AppManager.shared.isActivelyManagingAnyApp,
-                  !self.isTransportStartupActive else {
-                return
-            }
-            self.suspendedForBackground = true
-            await self.suspendEmbeddedTransportForBackground()
-            self.finishBackgroundSuspension(generation: expiredGeneration)
-        }
-    }
-
-    private func suspendEmbeddedTransportForBackground() async {
-        do {
-            try await minimuxerStop()
-        } catch {
-            debugLog("[TailscaleNodeManager] Minimuxer background stop reported: \(error.localizedDescription)")
-        }
-        await stopNode()
-    }
-
-    private func finishBackgroundSuspension(generation: UInt64) {
-        guard generation == backgroundLifecycleGeneration else { return }
-        backgroundSuspensionTask = nil
-        endBackgroundTask()
-    }
-
-    private func endBackgroundTask() {
-        let taskID = backgroundTaskID
-        backgroundTaskID = .invalid
-        guard taskID != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(taskID)
+        let proxy = try await prepareForTransportSelectionUnlocked()
+        activateTransport(using: proxy)
+        try await AppBootManager.shared.startMinimuxerForForegroundRecovery(pairingFile: pairingFile)
     }
 
     /// Starts and validates the node without changing persisted connection
     /// settings. Settings UI uses this before committing a mode change.
     func prepareForTransportSelection() async throws -> Socks5ProxyConfiguration {
+        if let foregroundRecoveryTask {
+            _ = try await foregroundRecoveryTask.value
+        }
+        return try await withLifecycleGate {
+            try await prepareForTransportSelectionUnlocked()
+        }
+    }
+
+    private func prepareForTransportSelectionUnlocked() async throws -> Socks5ProxyConfiguration {
+        try Task.checkCancellation()
         try validateTransportSelection()
-        try await authenticate()
+        try await authenticateUnlocked()
+        try Task.checkCancellation()
         guard let cachedLoopback else { throw TailscaleNodeError.noAddress }
         return try Self.makeProxyConfiguration(from: cachedLoopback)
     }
@@ -592,12 +607,16 @@ final class TailscaleNodeManager: ObservableObject {
     }
 
     func stop() async {
-        // Explicit teardown waits for a foreground recovery already in flight;
-        // the recovery path itself uses stopNode() to avoid waiting on itself.
-        if let foregroundRecoveryTask {
-            _ = await foregroundRecoveryTask.result
+        // Explicit teardown cancels any in-flight startup and foreground
+        // recovery before entering the serialized lifecycle gate.
+        startupFlight.cancel()
+        upTask?.cancel()
+        let recoveryTask = foregroundRecoveryTask
+        recoveryTask?.cancel()
+        _ = await recoveryTask?.result
+        await withLifecycleGate {
+            await stopNode()
         }
-        await stopNode()
     }
 
     private func stopNode() async {
@@ -670,7 +689,15 @@ final class TailscaleNodeManager: ObservableObject {
 
     private func cancelInteractiveLogin(generation: UInt64) async {
         guard lifecycleGeneration == generation else { return }
-        await stopNode()
+        let recoveryTask = foregroundRecoveryTask
+        recoveryTask?.cancel()
+        startupFlight.cancel()
+        upTask?.cancel()
+        _ = await recoveryTask?.result
+        await withLifecycleGate {
+            guard lifecycleGeneration == generation else { return }
+            await stopNode()
+        }
     }
 
     private static func makeProxyConfiguration(
@@ -713,6 +740,7 @@ private enum TailscaleNodeError: LocalizedError {
     case unsupportedGatewayBackend
     case unsupportedPairingProtocol
     case pairingFileUnavailable
+    case backendNotReady(String)
     case foregroundRecoveryFailed(String)
 
     var errorDescription: String? {
@@ -724,6 +752,7 @@ private enum TailscaleNodeError: LocalizedError {
         case .unsupportedGatewayBackend: "Embedded Tailscale requires the idevice gateway; other gateway modes remain available without Tailscale."
         case .unsupportedPairingProtocol: "Embedded Tailscale currently requires a Remote Pairing pairing file. Select Remote Pairing in pairing settings."
         case .pairingFileUnavailable: "The Remote Pairing file is unavailable; the embedded transport could not resume."
+        case .backendNotReady(let detail): "The embedded Tailscale backend is not ready: \(detail)"
         case .foregroundRecoveryFailed(let reason): "Foreground recovery could not restore the embedded Tailscale transport: \(reason)"
         }
     }

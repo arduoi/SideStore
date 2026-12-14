@@ -31,18 +31,26 @@ public final class AppBootManager {
     
 
     public nonisolated func startMinimuxer(pairingFile: String) async throws {
-        #if os(iOS)
-        if #available(iOS 17.0, *) {
-            await TailscaleNodeManager.shared.beginBackgroundManagedWork()
-        }
-        #endif
-        defer {
-            #if os(iOS)
-            if #available(iOS 17.0, *) {
-                Task { @MainActor in TailscaleNodeManager.shared.endBackgroundManagedWork() }
-            }
-            #endif
-        }
+        try await startMinimuxer(
+            pairingFile: pairingFile,
+            embeddedTransportAlreadyReady: false,
+            validatePairing: true
+        )
+    }
+
+    nonisolated func startMinimuxerForForegroundRecovery(pairingFile: String) async throws {
+        try await startMinimuxer(
+            pairingFile: pairingFile,
+            embeddedTransportAlreadyReady: true,
+            validatePairing: false
+        )
+    }
+
+    private nonisolated func startMinimuxer(
+        pairingFile: String,
+        embeddedTransportAlreadyReady: Bool,
+        validatePairing: Bool
+    ) async throws {
         debugLog("[AppBootManager] startMinimuxer() entered")
         defer { debugLog("[AppBootManager] startMinimuxer() exited") }
         syncMinimuxerBackendFromUserDefaults()
@@ -63,25 +71,31 @@ public final class AppBootManager {
                 throw OperationError.notReachable(reason: "Embedded Tailscale currently requires a Remote Pairing pairing file.")
             }
             // Install the runtime SOCKS route before minimuxer can start any device socket.
-            try await TailscaleNodeManager.shared.startIfConfigured()
+            if !embeddedTransportAlreadyReady {
+                try await TailscaleNodeManager.shared.startIfConfigured()
+            }
         }
         #endif
 
         try await minimuxerStart(pairingFile, preferred: preferred)
         
-        // Validate the pairing by trying to fetch the UDID
-        do {
-            debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection starting...")
-            let deviceUDID = try await fetchUDID(forceLive: true)
-            debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test SUCCEEDED. UDID: \(deviceUDID)")
-            self.needsPairingPrompt = false
-        } catch {
-            if case MinimuxerError.invalidPairing = error {
-                debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED. \(error)")
-                self.needsPairingPrompt = true
-                throw error
-            } else {
-                debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED but PAIRING FILE IS VALID. \(error)")
+        if validatePairing {
+            // Validate the pairing during normal boot. Foreground recovery has
+            // already validated the retained route and must not issue a second
+            // RSD request before readiness consumes that result.
+            do {
+                debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection starting...")
+                let deviceUDID = try await fetchUDID(forceLive: true)
+                debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test SUCCEEDED. UDID: \(deviceUDID)")
+                self.needsPairingPrompt = false
+            } catch {
+                if case MinimuxerError.invalidPairing = error {
+                    debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED. \(error)")
+                    self.needsPairingPrompt = true
+                    throw error
+                } else {
+                    debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED but PAIRING FILE IS VALID. \(error)")
+                }
             }
         }
     }

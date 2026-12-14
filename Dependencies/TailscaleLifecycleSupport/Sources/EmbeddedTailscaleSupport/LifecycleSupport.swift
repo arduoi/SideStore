@@ -83,21 +83,6 @@ public enum AsyncSequenceDrainer {
     }
 }
 
-/// Keeps the embedded transport available briefly for an iOS Settings handoff,
-/// but permits teardown once that grace expires and no app operation is active.
-public enum BackgroundTransportSuspensionPolicy {
-    public static let handoffGraceNanoseconds: UInt64 = 20_000_000_000
-
-    public static func shouldSuspend(
-        isBackground: Bool,
-        isTransportConfigured: Bool,
-        hasActiveOperation: Bool,
-        graceElapsed: Bool
-    ) -> Bool {
-        isBackground && isTransportConfigured && !hasActiveOperation && graceElapsed
-    }
-}
-
 /// A foreground probe must exercise the local authenticated SOCKS5/LocalAPI
 /// route independently of the remote device's pairing port.
 public enum EmbeddedTransportProbeResult: Equatable, Sendable {
@@ -110,8 +95,11 @@ public enum EmbeddedTransportProbeResult: Equatable, Sendable {
 /// Only a definitive local transport failure justifies destroying and
 /// recreating the embedded node. Device-port failures and timeouts are not.
 public enum ForegroundTransportRecoveryPolicy {
-    public static func shouldRestartEmbeddedNode(for probe: EmbeddedTransportProbeResult) -> Bool {
-        probe == .definitivelyClosed
+    public static func shouldRestartEmbeddedNode(
+        for probe: EmbeddedTransportProbeResult,
+        retainedTunnelIsHealthy: Bool = false
+    ) -> Bool {
+        !retainedTunnelIsHealthy && probe == .definitivelyClosed
     }
 }
 

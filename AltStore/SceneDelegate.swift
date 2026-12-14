@@ -77,9 +77,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate
         
         guard UIApplication.shared.applicationState == .background else { return }
 
-        // Record this on the scene delegate's synchronous lifecycle callback.
-        // iOS may suspend the process before the manager's 20-second grace task
-        // gets a chance to run; activation must still validate the transport.
+        // Record this on the synchronous scene callback so activation knows to
+        // validate the transport after iOS may have suspended the process.
         requiresTailscaleForegroundValidation = true
         if #available(iOS 17.0, *) {
             TailscaleNodeManager.shared.applicationDidEnterBackground()
