@@ -8,6 +8,7 @@
 
 import SwiftUI
 import Combine
+import EmbeddedTailscaleSupport
 import Minimuxer
 import Darwin
 
@@ -385,24 +386,58 @@ struct ConnectionConfigView: View {
         return nil
     }
 
+    @MainActor
     private func commitChanges() async {
         if let errorMsg = validateInputs() {
             self.validationError = errorMsg
             self.showValidationErrorAlert = true
             return
         }
+
+        #if os(iOS)
+        if draftUseTailscaleTransport {
+            guard #available(iOS 17.0, *) else {
+                self.validationError = "Embedded Tailscale requires iOS 17 or later."
+                self.showValidationErrorAlert = true
+                return
+            }
+            do {
+                try await ConnectionSettingsTransaction.prepareAndCommit(
+                    prepare: { try await TailscaleNodeManager.shared.prepareForTransportSelection() },
+                    commit: { proxy in applyDraftConfiguration(tailscaleProxy: proxy) }
+                )
+            } catch {
+                self.validationError = error.localizedDescription
+                self.showValidationErrorAlert = true
+                return
+            }
+        } else {
+            applyDraftConfiguration(tailscaleProxy: nil)
+        }
+        if !draftUseTailscaleTransport, #available(iOS 17.0, *) {
+            await TailscaleNodeManager.shared.stop()
+        }
+        #else
+        applyDraftConfiguration(tailscaleProxy: nil)
+        #endif
+
+        if minimuxer.gateway.pairingFileType == .rppairing {
+            try? await fetchUDID(forceLive: true)
+        }
+        await bindConnectionConfig()
+        showConfirmDialog = true
+    }
+
+    @MainActor
+    private func applyDraftConfiguration(tailscaleProxy: Socks5ProxyConfiguration?) {
         config.useLocalVPN = draftUseLocalVPN && !draftUseTailscaleTransport
         config.useTailscaleTransport = draftUseTailscaleTransport
         config.tailscaleTargetIp = draftTailscaleTargetIp.trimmingCharacters(in: .whitespacesAndNewlines)
         config.overrideTunnelPeerIp = draftOverrideTunnelPeerIp
         config.remoteServerIp = draftRemoteServerIp
-        #if os(iOS)
-        if !draftUseTailscaleTransport, #available(iOS 17.0, *) {
-            await TailscaleNodeManager.shared.stop()
-        }
-        #endif
         config.wireguardServerHost = draftWireGuardServerHost.trimmingCharacters(in: .whitespaces)
         config.wireguardServerPort = UInt16(draftWireGuardServerPort)!
+
         if minimuxer.gateway.pairingFileType == .rppairing {
             let portStr = draftRemotePairingPortOverride.trimmingCharacters(in: .whitespacesAndNewlines)
             if let port = Int(portStr), port > 0 && port <= 65535 {
@@ -411,26 +446,13 @@ struct ConnectionConfigView: View {
                 UserDefaults.standard.remotePairingPortOverride = 0
             }
             syncMinimuxerBackendFromUserDefaults()
-            #if os(iOS)
-            if draftUseTailscaleTransport {
-                guard #available(iOS 17.0, *) else {
-                    self.validationError = "Embedded Tailscale requires iOS 17 or later."
-                    self.showValidationErrorAlert = true
-                    return
-                }
-                do {
-                    try await TailscaleNodeManager.shared.startIfConfigured()
-                } catch {
-                    self.validationError = error.localizedDescription
-                    self.showValidationErrorAlert = true
-                    return
-                }
-            }
-            #endif
-            try? await fetchUDID(forceLive: true)
         }
-        await bindConnectionConfig()
-        showConfirmDialog = true
+
+        #if os(iOS)
+        if let tailscaleProxy, #available(iOS 17.0, *) {
+            TailscaleNodeManager.shared.activateTransport(using: tailscaleProxy)
+        }
+        #endif
     }
     
     private func dismiss() {

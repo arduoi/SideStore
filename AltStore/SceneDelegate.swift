@@ -9,9 +9,11 @@
 @preconcurrency import UIKit
 
 
+@MainActor
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate
 {
     var window: UIWindow?
+    private var requiresTailscaleForegroundValidation = false
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions)
     {
@@ -47,6 +49,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate
     func sceneDidBecomeActive(_ scene: UIScene)
     {
         debugLog("[SceneDelegate] sceneDidBecomeActive() invoked")
+        if requiresTailscaleForegroundValidation {
+            requiresTailscaleForegroundValidation = false
+            if #available(iOS 17.0, *) {
+                // This sets the validation requirement synchronously before any
+                // Refresh All task can enter the manager.
+                TailscaleNodeManager.shared.applicationWillEnterForeground()
+            }
+        }
         defer {
             // dump sidebackup logs if any
             Task.detached { await AppDelegate.dumpSideBackupLogsIfNeeded() }
@@ -66,6 +76,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate
         // to restore the scene back to its current state.
         
         guard UIApplication.shared.applicationState == .background else { return }
+
+        // Record this on the synchronous scene callback so activation knows to
+        // validate the transport after iOS may have suspended the process.
+        requiresTailscaleForegroundValidation = true
+        if #available(iOS 17.0, *) {
+            TailscaleNodeManager.shared.applicationDidEnterBackground()
+        }
         
         // Make sure to update AppDelegate.applicationDidEnterBackground() as well.
 

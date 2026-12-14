@@ -93,7 +93,7 @@ final class WirelessPairViewModel: ObservableObject {
     // Client PIN Prompt State
     @Published var isPinPromptPresented = false
     @Published var enteredPin = ""
-    private var pinPromptCallback: ((String) -> Void)?
+    private var pinPromptCallback: ((String?) -> Void)?
     
     // Share Sheet State
     @Published var shareSheetURL: URL? = nil
@@ -144,7 +144,7 @@ final class WirelessPairViewModel: ObservableObject {
         }
         
         wirelessPairing.onPinReceived = { [weak self] (pin: String) in
-            debugLog("[WirelessPairViewModel] onPinReceived callback received: pin='\(pin)'")
+            debugLog("[WirelessPairViewModel] onPinReceived callback received")
             Task { @MainActor in
                 guard let self = self else { return }
                 self.pinCode = pin
@@ -153,7 +153,7 @@ final class WirelessPairViewModel: ObservableObject {
             }
         }
         
-        wirelessPairing.onRequestPin = { [weak self] (submitPin: @escaping (String) -> Void) in
+        wirelessPairing.onRequestPin = { [weak self] (submitPin: @escaping (String?) -> Void) in
             debugLog("[WirelessPairViewModel] onRequestPin callback received from wirelessPairing")
             Task { @MainActor in
                 guard let self = self else { return }
@@ -168,9 +168,16 @@ final class WirelessPairViewModel: ObservableObject {
     
     func submitEnteredPin() {
         let pin = enteredPin.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalPin = pin.isEmpty ? "000000" : pin
-        debugLog("[WirelessPairViewModel] submitEnteredPin() sending PIN '\(finalPin)' to gateway")
-        pinPromptCallback?(finalPin)
+        guard !pin.isEmpty else {
+            debugLog("[WirelessPairViewModel] empty PIN submission cancelled")
+            pinPromptCallback?(nil)
+            pinPromptCallback = nil
+            isPinPromptPresented = false
+            enteredPin = ""
+            return
+        }
+        debugLog("[WirelessPairViewModel] submitting PIN to gateway")
+        pinPromptCallback?(pin)
         pinPromptCallback = nil
         isPinPromptPresented = false
         enteredPin = ""
@@ -178,7 +185,7 @@ final class WirelessPairViewModel: ObservableObject {
     
     func cancelPinPrompt() {
         debugLog("[WirelessPairViewModel] cancelPinPrompt() cancelling PIN prompt")
-        pinPromptCallback?("000000")
+        pinPromptCallback?(nil)
         pinPromptCallback = nil
         isPinPromptPresented = false
         enteredPin = ""
