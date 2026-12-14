@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feature/tailscale-transport
+      - feature/tailscale-cellular
   pull_request:
     branches:
       - feature/tailscale-transport
